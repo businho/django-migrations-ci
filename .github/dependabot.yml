@@ -1,0 +1,18 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      github-actions:
+        patterns: ["*"]
+
+  # The example pins its dependencies, so security updates can fix them.
+  - package-ecosystem: pip
+    directory: /example
+    schedule:
+      interval: monthly
+    groups:
+      example:
+        patterns: ["*"]
