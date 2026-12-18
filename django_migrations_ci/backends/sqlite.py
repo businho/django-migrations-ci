@@ -4,8 +4,7 @@ from django_migrations_ci import shell
 
 
 def dump(connection, output_file):
-    database = connection.settings_dict["NAME"]
-    stdout = shell.exec(f"sqlite3 {database} .dump")
+    stdout = shell.exec_client(connection, "sqlite3", parameters=[".dump"])
     with open(output_file, "wb") as f:
         f.write(stdout)
 

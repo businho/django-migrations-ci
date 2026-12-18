@@ -1,18 +1,149 @@
+import logging
+import sys
+from types import SimpleNamespace
+from unittest.mock import patch
+
 import pytest
+from django.db.backends.mysql.client import DatabaseClient as MySQLClient
+from django.db.backends.postgresql.client import DatabaseClient as PostgreSQLClient
 
 from django_migrations_ci import shell
+from django_migrations_ci.backends import mysql, postgresql
+
+
+def _python(code):
+    return [sys.executable, "-c", code]
 
 
 def test_shell_ok():
-    stdout = shell.exec("ls")
+    stdout = shell.exec(["ls"])
     assert b"\nREADME.md\n" in stdout
 
 
-def test_shell_error():
+def test_shell_not_found():
     with pytest.raises(shell.MigrateCIShellException, match=r"oof.+not found"):
-        shell.exec("oof")
+        shell.exec(["oof"])
+
+
+def test_shell_error():
+    code = "import sys; sys.stderr.write('oof\\n'); sys.exit(2)"
+    with pytest.raises(shell.MigrateCIShellException, match=r"^oof$"):
+        shell.exec(_python(code))
+
+
+def test_shell_error_without_stderr():
+    with pytest.raises(shell.MigrateCIShellException, match=r"exited with status 3"):
+        shell.exec(_python("import sys; sys.exit(3)"))
+
+
+def test_shell_warning_is_not_an_error(caplog):
+    code = "import sys; print('ok'); sys.stderr.write('Warning: careful\\n')"
+    with caplog.at_level(logging.WARNING, logger="django_migrations_ci.shell"):
+        stdout = shell.exec(_python(code))
+    assert stdout.strip() == b"ok"
+    assert "Warning: careful" in caplog.text
 
 
 def test_shell_custom_env():
-    stdout = shell.exec("echo $FOO", env={"FOO": "BAR"})
+    stdout = shell.exec(
+        _python("import os; print(os.environ['FOO'])"), env={"FOO": "BAR"}
+    )
     assert stdout == b"BAR\n"
+
+
+def test_shell_args_are_not_parsed_by_a_shell():
+    stdout = shell.exec([*_python("import sys; print(sys.argv[1])"), "a b; $FOO"])
+    assert stdout == b"a b; $FOO\n"
+
+
+def _connection(client, **settings_dict):
+    settings_dict = {
+        "NAME": "test_db",
+        "USER": "",
+        "PASSWORD": "",
+        "HOST": "",
+        "PORT": "",
+        "OPTIONS": {},
+        **settings_dict,
+    }
+    return SimpleNamespace(client=client, settings_dict=settings_dict)
+
+
+def _dump_command(backend, connection):
+    with patch.object(shell, "exec") as exec_mock:
+        backend.dump(connection, "/path/to/dump.sql")
+    (args, env), _ = exec_mock.call_args
+    return args, env
+
+
+def test_postgresql_dump_without_host():
+    connection = _connection(PostgreSQLClient, USER="postgres")
+    args, env = _dump_command(postgresql, connection)
+    assert args == [
+        "pg_dump",
+        "--no-owner",
+        "--inserts",
+        "-f",
+        "/path/to/dump.sql",
+        "-U",
+        "postgres",
+        "test_db",
+    ]
+    assert env is None
+
+
+def test_postgresql_dump_with_host_and_password():
+    connection = _connection(
+        PostgreSQLClient,
+        USER="postgres",
+        PASSWORD="secret",  # noqa: S106
+        HOST="db.example.com",
+        PORT="5433",
+        OPTIONS={"sslmode": "require"},
+    )
+    args, env = _dump_command(postgresql, connection)
+    assert args == [
+        "pg_dump",
+        "--no-owner",
+        "--inserts",
+        "-f",
+        "/path/to/dump.sql",
+        "-U",
+        "postgres",
+        "-h",
+        "db.example.com",
+        "-p",
+        "5433",
+        "test_db",
+    ]
+    assert env == {"PGPASSWORD": "secret", "PGSSLMODE": "require"}
+
+
+def test_mysql_dump_without_host():
+    connection = _connection(MySQLClient, USER="root")
+    args, env = _dump_command(mysql, connection)
+    assert args == [
+        "mysqldump",
+        "--user=root",
+        "test_db",
+        "--result-file=/path/to/dump.sql",
+    ]
+    assert env is None
+
+
+def test_mysql_dump_with_socket_and_password():
+    connection = _connection(
+        MySQLClient,
+        USER="root",
+        PASSWORD="secret",  # noqa: S106
+        HOST="/var/run/mysqld/mysqld.sock",
+    )
+    args, env = _dump_command(mysql, connection)
+    assert args == [
+        "mysqldump",
+        "--user=root",
+        "--socket=/var/run/mysqld/mysqld.sock",
+        "test_db",
+        "--result-file=/path/to/dump.sql",
+    ]
+    assert env == {"MYSQL_PWD": "secret"}
