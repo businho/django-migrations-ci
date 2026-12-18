@@ -164,7 +164,7 @@ def test_checksum(capsys, mocker, tmpdir):
 
 
 class StorageSpy(FileSystemStorage):
-    initialized_with: ClassVar = []
+    initialized_with: ClassVar[list[str]] = []
 
     def __init__(self, location):
         super().__init__(location)

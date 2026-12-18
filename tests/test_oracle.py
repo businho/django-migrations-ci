@@ -1,4 +1,4 @@
-import datetime
+import datetime as dt
 import decimal
 import os
 import re
@@ -109,7 +109,7 @@ def _create_schema(connection):
             photo=bytes(range(256)) * 200,
             price=decimal.Decimal("-1234567890123456789012345678.0123456789"),
             # python-oracledb stores it with mixed signs.
-            duration=datetime.timedelta(days=-3, seconds=5, microseconds=7),
+            duration=dt.timedelta(days=-3, seconds=5, microseconds=7),
             hash=b"\x00\xff",
         )
         cursor.execute(

@@ -44,7 +44,7 @@ It works with `pytest-django` too as a plugin:
 pytest --migrateci --reuse-db
 ```
 
-The recommended way to work with it is configuring default [pytest `addopts`](https://docs.pytest.org/en/7.1.x/example/simple.html#how-to-change-command-line-options-defaults) with `--migrateci --reuse-db` to run without recreating database. When you want to recreate, run pytest with `--create-db` that has precedence over `--reuse-db`.
+The recommended way to work with it is configuring default [pytest `addopts`](https://docs.pytest.org/en/stable/example/simple.html#how-to-change-command-line-options-defaults) with `--migrateci --reuse-db` to run without recreating database. When you want to recreate, run pytest with `--create-db` that has precedence over `--reuse-db`.
 
 
 ## Parallel tests
@@ -56,8 +56,11 @@ The recommended way to work with it is configuring default [pytest `addopts`](ht
 
 ### Parallel tests with pytest-django
 
+Parallel tests with pytest use [pytest-xdist](https://pypi.org/project/pytest-xdist)
+and its `-n` option:
+
 ```shell
-pytest --migrateci --reuse-db --parallel $(nproc)
+pytest --migrateci --reuse-db -n $(nproc)
 ```
 
 Also check [database names for parallel tests](#database-names-for-parallel-tests).
@@ -72,10 +75,11 @@ Saving cache files to an external storage allow the lib to reuse partial migrati
 When you write a new migration, it will try to get a cache without this
 last migration and load from it, running only the new migrations.
 
-An S3 example,, but it works with any custom backend:
+An S3 example, but it works with any custom backend:
 
 ```python
 from storages.backends.s3boto3 import S3Boto3Storage
+
 
 class MigrateCIStorage(S3Boto3Storage):
     bucket_name = "mybucket-migrateci-cache"
@@ -87,7 +91,7 @@ class MigrateCIStorage(S3Boto3Storage):
 
 ##### `MIGRATECI_LOCATION=""`
 
-[File storage API](https://docs.djangoproject.com/en/4.1/ref/files/storage/#the-filesystemstorage-class) has a location arg that all backend use in some way.
+[File storage API](https://docs.djangoproject.com/en/stable/ref/files/storage/#the-filesystemstorage-class) has a location arg that all backend use in some way.
 
 If no storage is defined, it defaults to `~/.migrateci` to make it easy to work local.
 
@@ -95,7 +99,7 @@ If no storage is defined, it defaults to `~/.migrateci` to make it easy to work 
 
 The [`pytest-django`](https://pypi.org/project/pytest-django) package use custom test database names.
 
-If you use it and don´t change their default fixtures, just use `MIGRATECI_PYTEST=True`.
+If you use it and don't change their default fixtures, just use `MIGRATECI_PYTEST=True`.
 
 
 #### `MIGRATECI_PARALLEL=None`
@@ -158,9 +162,14 @@ In the past, I tried to optimize that on Django core, but learnt it's a [running
 * postgresql
 * sqlite3
 
+PostgreSQL, MySQL and sqlite3 dumps run their client tools, `pg_dump`,
+`mysqldump` and `sqlite3`, so they must be installed. They connect with the
+same settings as `manage.py dbshell`, including a Unix socket when `HOST` is
+empty.
+
 Django default run sqlite3 tests as in memory database and does not work because
 `migrateci` runs in a different process. Add a test database name to settings,
-like [sqlite test settings](django_migrations_ci/tests/testapp/settings_sqlite.py).
+like [sqlite test settings](tests/testapp/settings_sqlite.py).
 
 Oracle doesn't have a dump tool like `pg_dump`, so `migrateci` dumps the test
 user schema with `DBMS_METADATA` and its data with queries. It dumps tables,
