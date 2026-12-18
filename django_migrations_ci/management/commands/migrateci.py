@@ -3,18 +3,8 @@ from pathlib import Path
 
 from django.conf import settings as django_settings
 from django.core.management.base import BaseCommand, CommandError
+from django.test.runner import get_max_test_processes
 from django.utils.module_loading import import_string
-
-try:
-    from django.test.runner import get_max_test_processes  # type: ignore[attr-defined]
-except ImportError:
-    # Django<4
-    def get_max_test_processes() -> int:
-        raise CommandError(
-            "Django<4 do not implement get_max_test_processes."
-            " Use --parallel $(nproc) to not depend on this.",
-        )
-
 
 from django_migrations_ci import django
 from django_migrations_ci.conf import settings
