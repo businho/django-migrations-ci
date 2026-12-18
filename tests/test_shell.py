@@ -82,7 +82,7 @@ def test_postgresql_dump_without_host():
     assert args == [
         "pg_dump",
         "--no-owner",
-        "--inserts",
+        "--rows-per-insert=1000",
         "-f",
         "/path/to/dump.sql",
         "-U",
@@ -105,7 +105,7 @@ def test_postgresql_dump_with_host_and_password():
     assert args == [
         "pg_dump",
         "--no-owner",
-        "--inserts",
+        "--rows-per-insert=1000",
         "-f",
         "/path/to/dump.sql",
         "-U",
