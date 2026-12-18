@@ -214,6 +214,28 @@ def test_recreate_db(tmpdir):
     _check_db(connection)
 
 
+def test_dump_and_load_many_rows(tmpdir):
+    cli(location=tmpdir)
+
+    connection = connections["default"]
+    new_data = [
+        (2, "Hogwarts knight bus"),
+        (3, "It's a\n\\restrict bus"),
+        (4, "Ônibus"),
+    ]
+    with django.test_db(connection):
+        with connection.cursor() as cursor:
+            cursor.executemany("INSERT INTO testapp_bus VALUES (%s, %s)", new_data)
+        # Replace the cache with a dump of these rows.
+        cached_file = f"migrateci-{connection.vendor}-default-{CHECKSUM_0002}"
+        django.dump(connection, cached_file, FileSystemStorage(location=str(tmpdir)))
+
+    # Recreate the database from the cache.
+    cli(location=tmpdir)
+
+    _check_db(connection, new_data=new_data)
+
+
 def test_reuse_db(tmpdir):
     # Create database.
     cli(location=tmpdir)

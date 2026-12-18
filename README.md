@@ -117,6 +117,9 @@ class MigrateCIStorage(S3Storage):
 
 If no storage is defined, it defaults to `~/.migrateci` to make it easy to work local.
 
+`migrateci` never deletes cache files: a dump per migration state accumulates
+there. Delete old files whenever you want, the next run dumps what it misses.
+
 ##### `MIGRATECI_PYTEST=False`
 
 The [`pytest-django`](https://pypi.org/project/pytest-django) package use custom test database names.
@@ -184,10 +187,10 @@ In the past, I tried to optimize that on Django core, but learnt it's a [running
 * postgresql
 * sqlite3
 
-PostgreSQL, MySQL and sqlite3 dumps run their client tools, `pg_dump`,
-`mysqldump` and `sqlite3`, so they must be installed. They connect with the
-same settings as `manage.py dbshell`, including a Unix socket when `HOST` is
-empty.
+PostgreSQL and MySQL dumps run their client tools, `pg_dump` and
+`mysqldump`, so they must be installed. They connect with the same settings as
+`manage.py dbshell`, including a Unix socket when `HOST` is empty. sqlite3
+dumps don't need the `sqlite3` tool.
 
 Django default run sqlite3 tests as in memory database and does not work because
 `migrateci` runs in a different process. Add a test database name to settings,
