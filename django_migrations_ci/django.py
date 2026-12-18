@@ -102,13 +102,9 @@ def clone_test_db(connection, parallel, is_pytest=False, *, verbosity=1):
 
 
 def _fix_sqlite_pytest_suffix(db_name):
-    # Django<4 generate sqlite3 names with two dots, like db_1..sqlite3,
-    # it is cleaned here to db_1.sqlite3.
-    clean_db_name = re.sub(r"\.+", ".", db_name)
     # Django clone_test_db create file db_gw0.sqlite3, but pytest-django
     # expects db.sqlite3_gw0. Lets rename the file.
-    pytest_db_name = re.sub(r"(_gw\d+)(\.)+(.+)$", r".\3\1", clean_db_name)
-    return pytest_db_name  # noqa: RET504
+    return re.sub(r"(_gw\d+)\.(.+)$", r".\2\1", str(db_name))
 
 
 @contextmanager
@@ -131,16 +127,7 @@ def test_db(connection, suffix=""):  # noqa: PT028
 
     if suffix:
         if connection.vendor == "sqlite":
-            settings_dict = connection.creation.get_test_db_clone_settings(suffix)
-            _generated_db_name = settings_dict["NAME"]
-            # Django<4 generate sqlite3 names with two dots, like db_1..sqlite3,
-            # or if it does not have an extension, database name will end with a dot.
-            dotbug = ".." in _generated_db_name or _generated_db_name.endswith(".")
-            test_db_name = _transform_sqlite_db_name(
-                test_db_name,
-                suffix=suffix,
-                dotbug=dotbug,
-            )
+            test_db_name = _transform_sqlite_db_name(test_db_name, suffix=suffix)
         else:
             test_db_name += f"_{suffix}"
 
@@ -157,17 +144,14 @@ def test_db(connection, suffix=""):  # noqa: PT028
         connection.close()
 
 
-def _transform_sqlite_db_name(db_name, *, suffix="", dotbug=False):
+def _transform_sqlite_db_name(db_name, *, suffix=""):
     if suffix:
-        suffix = f"_{suffix}"
-    if dotbug:
-        suffix += "."
-
-    # db.sqlite3_1 to db_1.sqlite3.
-    db_name = re.sub(r"(.+)(\..+)$", rf"\1{suffix}\2", db_name)
-    # db_gw1.sqlite3 to db.sqlite3_gw1
-    db_name = re.sub(r"(_gw\d+)\.+(.+)$", r".\2\1", db_name)
-    return db_name  # noqa: RET504
+        # The name Django clone_test_db gives: db.sqlite3 to db_1.sqlite3,
+        # with the same os.path.splitext.
+        root, ext = os.path.splitext(db_name)  # noqa: PTH122
+        db_name = f"{root}_{suffix}{ext}"
+    # pytest-django names: db_gw1.sqlite3 to db.sqlite3_gw1.
+    return _fix_sqlite_pytest_suffix(db_name)
 
 
 def load(connection, input_file, storage, *, verbosity=1):

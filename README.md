@@ -69,7 +69,8 @@ Also check [database names for parallel tests](#database-names-for-parallel-test
 
 ##### `MIGRATECI_STORAGE="django.core.files.storage.FileSystemStorage"`
 
-File storage class. The [django-storages](https://pypi.org/project/django-storages/) package has many backends implemented.
+File storage: a key of the Django [`STORAGES`](https://docs.djangoproject.com/en/stable/ref/settings/#std-setting-STORAGES)
+setting, or the path of a storage class. The [django-storages](https://pypi.org/project/django-storages/) package has many backends implemented.
 
 Saving cache files to an external storage allow the lib to reuse partial migrations.
 When you write a new migration, it will try to get a cache without this
@@ -78,10 +79,31 @@ last migration and load from it, running only the new migrations.
 An S3 example, but it works with any custom backend:
 
 ```python
-from storages.backends.s3boto3 import S3Boto3Storage
+STORAGES = {
+    # ... "default" and "staticfiles"
+    "migrateci": {
+        "BACKEND": "storages.backends.s3.S3Storage",
+        "OPTIONS": {
+            "bucket_name": "mybucket-migrateci-cache",
+            "region_name": "us-east-1",
+            "object_parameters": {
+                "StorageClass": "REDUCED_REDUNDANCY",
+            },
+        },
+    },
+}
+
+MIGRATECI_STORAGE = "migrateci"
+```
+
+A storage class works too, like `MIGRATECI_STORAGE = "myproject.storages.MigrateCIStorage"`
+for this one:
+
+```python
+from storages.backends.s3 import S3Storage
 
 
-class MigrateCIStorage(S3Boto3Storage):
+class MigrateCIStorage(S3Storage):
     bucket_name = "mybucket-migrateci-cache"
     region_name = "us-east-1"
     object_parameters = {
