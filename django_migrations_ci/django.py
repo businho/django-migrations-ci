@@ -182,11 +182,7 @@ def load(connection, input_file, storage, *, verbosity=1):
             # sqlite3.Warning: You can only execute one statement at a time.
             cursor.executescript(sql)
         elif connection.vendor == "postgresql":
-            # strip postgresql meta commands from dump
-            filtered_sql = "\n".join(
-                line for line in sql.splitlines() if not line.lstrip().startswith("\\")
-            )
-            cursor.execute(filtered_sql)
+            cursor.execute(_get_db_backend(connection).loadable_sql(connection, sql))
         elif connection.vendor == "oracle":
             _get_db_backend(connection).load(connection, sql)
         else:
