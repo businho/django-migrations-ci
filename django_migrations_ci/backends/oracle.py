@@ -207,7 +207,10 @@ END;
 
 def dump(connection, output_file):
     connection.ensure_connection()
-    with connection.connection.cursor() as cursor, open(output_file, "w") as f:
+    with (
+        connection.connection.cursor() as cursor,
+        open(output_file, "w", encoding="utf-8") as f,
+    ):
         # Database is python-oracledb, or cx_Oracle in Django<5.
         for entry in _dump(cursor, connection.Database):
             f.write(json.dumps(entry))
