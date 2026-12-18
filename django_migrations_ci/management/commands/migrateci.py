@@ -9,7 +9,7 @@ try:
     from django.test.runner import get_max_test_processes  # type: ignore[attr-defined]
 except ImportError:
     # Django<4
-    def get_max_test_processes():
+    def get_max_test_processes() -> int:
         raise CommandError(
             "Django<4 do not implement get_max_test_processes."
             " Use --parallel $(nproc) to not depend on this.",
@@ -44,7 +44,7 @@ class Command(BaseCommand):
             dest="only_print_checksum",
             action="store_true",
             default=False,
-            help="Prints the current checksum and exits."
+            help="Prints the current checksum and exits.",
         )
 
     def _setup_logging(self):
@@ -72,11 +72,20 @@ class Command(BaseCommand):
         elif parallel is not None:
             parallel = int(parallel)
 
-        if hasattr(django_settings, "STORAGES") and "default" in django_settings.STORAGES:
-            default_file_storage = django_settings.STORAGES["default"].get("BACKEND", "django.core.files.storage.FileSystemStorage")
+        if (
+            hasattr(django_settings, "STORAGES")
+            and "default" in django_settings.STORAGES
+        ):
+            default_file_storage = django_settings.STORAGES["default"].get(
+                "BACKEND", "django.core.files.storage.FileSystemStorage"
+            )
         else:
             # Django < 5.0
-            default_file_storage = getattr(django_settings, "DEFAULT_FILE_STORAGE", "django.core.files.storage.FileSystemStorage")
+            default_file_storage = getattr(
+                django_settings,
+                "DEFAULT_FILE_STORAGE",
+                "django.core.files.storage.FileSystemStorage",
+            )
 
         storage_class = import_string(storage_class or default_file_storage)
         default_storage_class = import_string(

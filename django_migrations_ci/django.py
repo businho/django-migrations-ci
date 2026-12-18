@@ -112,7 +112,7 @@ def _fix_sqlite_pytest_suffix(db_name):
 
 
 @contextmanager
-def test_db(connection, suffix=""):
+def test_db(connection, suffix=""):  # noqa: PT028
     if connection.vendor == "oracle":
         # Oracle test databases are users in the same database.
         with _get_db_backend(connection).test_user(connection):
@@ -184,8 +184,7 @@ def load(connection, input_file, storage, *, verbosity=1):
         elif connection.vendor == "postgresql":
             # strip postgresql meta commands from dump
             filtered_sql = "\n".join(
-                line for line in sql.splitlines()
-                if not line.lstrip().startswith("\\")
+                line for line in sql.splitlines() if not line.lstrip().startswith("\\")
             )
             cursor.execute(filtered_sql)
         elif connection.vendor == "oracle":
@@ -207,7 +206,10 @@ def dump(connection, output_file, storage, *, verbosity=1):
         tmp_sql_fp.flush()
 
         # Copy it to the storage.
-        with open(tmp_sql_fp.name, "r") as input_fp, storage.open(output_file, "w") as output_fp:
+        with (
+            open(tmp_sql_fp.name) as input_fp,
+            storage.open(output_file, "w") as output_fp,
+        ):
             output_fp.write(input_fp.read())
 
 
