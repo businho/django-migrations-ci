@@ -1,5 +1,7 @@
-django
-django-storages
-pytest
+django==5.2.20; python_version < "3.12"
+django==6.1.4; python_version >= "3.12"
+django-storages==1.14.6
+pytest==9.2.0
 pytest-django<4.7
-pytest-xdist
+pytest-xdist==3.9.0
+sqlparse==0.6.1
