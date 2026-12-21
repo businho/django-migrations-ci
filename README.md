@@ -189,8 +189,10 @@ In the past, I tried to optimize that on Django core, but learnt it's a [running
 
 PostgreSQL and MySQL dumps run their client tools, `pg_dump` and
 `mysqldump`, so they must be installed. They connect with the same settings as
-`manage.py dbshell`, including a Unix socket when `HOST` is empty. sqlite3
-dumps don't need the `sqlite3` tool.
+`manage.py dbshell`, including a Unix socket when `HOST` is empty.
+
+sqlite3 needs no tool: its cache is a copy of the database file, made by SQLite
+itself. A cache that an older version of `migrateci` made, as SQL, still loads.
 
 Django default run sqlite3 tests as in memory database and does not work because
 `migrateci` runs in a different process. Add a test database name to settings,
@@ -206,6 +208,13 @@ Oracle only tells the next value of an identity column by giving it. So the
 dump takes the next value of each identity column that was used and restarts
 the column at that value. The dumped database gives the same ids as before, and
 the databases restored from the cache continue at the same ids.
+
+A database restored from the cache has the same rows as the one the migrations
+create, with one known exception. On MySQL, a number inside a JSON value can
+change in its last digits if it has a fraction or doesn't fit in 64 bits:
+`mysqldump` writes the text MySQL makes of the number, and MySQL can read
+another number from that text. It was seen with numbers smaller than 0.000001
+or larger than 1e30, and with integers that don't fit in 64 bits.
 
 ## Database names for parallel tests
 

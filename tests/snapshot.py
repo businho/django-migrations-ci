@@ -34,11 +34,20 @@ def snapshot(connection, *, suffix="", ignore=()):
     can only be read once.
     """
     with django.test_db(connection, suffix=suffix):
-        return {
-            "tables": _tables(connection, ignore),
-            "native schema": _native_schema(connection),
-            "next ids": _next_ids(connection),
-        }
+        return read(connection, ignore=ignore)
+
+
+def read(connection, *, ignore=(), next_ids=None):
+    """Read the database a connection is in.
+
+    `next_ids` inserts rows and returns their ids. The default knows the tables
+    of tests/richapp.
+    """
+    return {
+        "tables": _tables(connection, ignore),
+        "native schema": _native_schema(connection),
+        "next ids": (next_ids or _next_ids)(connection),
+    }
 
 
 def _tables(connection, ignore):

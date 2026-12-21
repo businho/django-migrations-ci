@@ -33,6 +33,7 @@ migrateci = "django_migrations_ci.pytest_plugin"
 
 [dependency-groups]
 dev = [
+    "hypothesis>=6.150",
     "mysqlclient>=2.3.2",
     "psycopg2>=2.9.13",
     "pytest>=9.0",
@@ -129,6 +130,8 @@ ignore = [
 "tests/richapp/migrations/*" = ["RUF012"]
 # Django declares model options in a Meta class with list attributes.
 "tests/richapp/models.py" = ["D106", "RUF012"]
+# A model with a column of each kind, nullable to find the smallest failure.
+"tests/test_round_trip.py" = ["D106", "DJ001"]
 # Django's generated manage.py imports Django inside main().
 "manage.py" = ["PLC0415"]
 "example/manage.py" = ["PLC0415"]
