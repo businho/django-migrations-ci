@@ -63,6 +63,9 @@ def setup_test_db(*, verbosity=1):
         verbosity=verbosity,
         interactive=False,
         keepdb=True,
+        # Django reads every row of the database to memory here, for tests that
+        # run in this process to roll back to. No tests run in this process.
+        serialized_aliases=[],
     )
 
     # Django setup_databases change original settings and don't care about it
