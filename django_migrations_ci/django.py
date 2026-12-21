@@ -180,6 +180,10 @@ def load(connection, input_file, storage, *, verbosity=1):
             cursor.execute(backend.loadable_sql(connection, sql))
         else:
             cursor.execute(sql)
+    if connection.vendor == "postgresql":
+        # The script of pg_dump empties the search_path of the session, and
+        # then no table is found by its name.
+        connection.close()
 
 
 def dump(connection, output_file, storage, *, verbosity=1):
