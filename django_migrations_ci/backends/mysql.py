@@ -7,7 +7,11 @@ def dump(connection, output_file):
     shell.exec_client(
         connection,
         "mysqldump",
-        parameters=[f"--result-file={output_file}"],
+        parameters=[
+            f"--result-file={output_file}",
+            # Binary values as hex: the bytes themselves aren't valid UTF-8.
+            "--hex-blob",
+        ],
     )
 
 
