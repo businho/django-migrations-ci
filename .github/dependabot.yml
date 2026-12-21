@@ -8,6 +8,16 @@ updates:
       github-actions:
         patterns: ["*"]
 
+  # The library. Without this entry its dependency graph job no longer runs,
+  # and its last result, which also lists the example's packages, stays as is.
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      library:
+        patterns: ["*"]
+
   # The example pins its dependencies, so security updates can fix them.
   - package-ecosystem: pip
     directory: /example
