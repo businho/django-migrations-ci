@@ -2,11 +2,31 @@ import contextlib
 import os
 from pathlib import Path
 
+import hypothesis
 import pytest
 from django.db import DatabaseError
 
 from django_migrations_ci import django
 from django_migrations_ci.backends import oracle
+
+# The tests with generated values, like tests/test_round_trip.py, try the same
+# examples in every run: a test that fails is about the change being tested.
+# To look for new bugs, run them with --hypothesis-profile=explore.
+# An Oracle dump takes more than 10 seconds, even of one table.
+_slow_database = os.getenv("DATABASES_MODULE") == "oracle"
+hypothesis.settings.register_profile(
+    "fixed",
+    derandomize=True,
+    deadline=None,
+    max_examples=3 if _slow_database else 50,
+)
+hypothesis.settings.register_profile(
+    "explore",
+    deadline=None,
+    max_examples=100 if _slow_database else 1000,
+    print_blob=True,
+)
+hypothesis.settings.load_profile("fixed")
 
 
 @pytest.fixture(scope="session", autouse=True)

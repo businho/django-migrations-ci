@@ -4,6 +4,7 @@ dist/
 .eggs/
 *.egg-info/
 .tox/
+.hypothesis/
 
 .coverage
 .python-version

@@ -209,6 +209,13 @@ dump takes the next value of each identity column that was used and restarts
 the column at that value. The dumped database gives the same ids as before, and
 the databases restored from the cache continue at the same ids.
 
+A database restored from the cache has the same rows as the one the migrations
+create, with one known exception. On MySQL, a number inside a JSON value can
+change in its last digits if it has a fraction or doesn't fit in 64 bits:
+`mysqldump` writes the text MySQL makes of the number, and MySQL can read
+another number from that text. It was seen with numbers smaller than 0.000001
+or larger than 1e30, and with integers that don't fit in 64 bits.
+
 ## Database names for parallel tests
 
 Django test framework has a `--parallel N` flag to test with N parallel processes,
