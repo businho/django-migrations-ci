@@ -187,6 +187,10 @@ In the past, I tried to optimize that on Django core, but learnt it's a [running
 * postgresql
 * sqlite3
 
+The tests run with PostgreSQL 15 to 19, MySQL 8.4, 9.7 and its newest release,
+and Oracle Database Free. They run on every change and also every week, because
+a new release of a database or of a dump tool can break `migrateci`.
+
 PostgreSQL and MySQL dumps run their client tools, `pg_dump` and
 `mysqldump`, so they must be installed. They connect with the same settings as
 `manage.py dbshell`, including a Unix socket when `HOST` is empty.

@@ -8,6 +8,11 @@ on:
     branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
+  schedule:
+    # Every Monday: a new release of a database, of a dump tool, of Django or
+    # of a driver can break the tests without any commit here.
+    - cron: "23 6 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -21,7 +26,7 @@ jobs:
       matrix:
         python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
 
-    services:
+    services: &services
       postgres:
         # The oldest supported PostgreSQL, dumped by the runner's newer pg_dump.
         image: postgres:15
@@ -83,3 +88,109 @@ jobs:
       with:
         token: ${{ secrets.CODECOV_TOKEN }}
         verbose: true
+
+  postgresql:
+    name: PostgreSQL ${{ matrix.version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The other versions with support: 15 is in the build job.
+        version: ["16", "17", "18", "19"]
+
+    services:
+      postgres:
+        image: postgres:${{ matrix.version }}
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@v7
+      with:
+        python-version: "3.14"
+    - name: Install pg_dump ${{ matrix.version }}
+      # The pg_dump of the same version as the server, from the PostgreSQL
+      # repository. The runner has only one version, and pg_dump refuses a
+      # server newer than itself.
+      env:
+        VERSION: ${{ matrix.version }}
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y postgresql-common
+        sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+        sudo apt-get install -y "postgresql-client-$VERSION"
+        echo "/usr/lib/postgresql/$VERSION/bin" >> "$GITHUB_PATH"
+    - name: Test with tox
+      run: |
+        pg_dump --version
+        python -m pip install tox
+        tox -e py314-djlatest-postgresql
+
+  mysql:
+    name: MySQL ${{ matrix.version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # After 8.4, which is in the build job: 9, the next LTS, where GTIDs
+        # are on by default, and the newest release.
+        version: ["9", "innovation"]
+
+    services:
+      mysql:
+        image: mysql:${{ matrix.version }}
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: yes
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@v7
+      with:
+        python-version: "3.14"
+    - name: Test with tox
+      # With the mysqldump and the mysql of the runner, which are older than
+      # these servers.
+      run: |
+        sudo apt install -y mysql-client
+        mysqldump --version
+        python -m pip install tox
+        tox -e py314-djlatest-mysql
+
+  explore:
+    # The other runs try the same generated examples every time, and this one
+    # tries new ones: it looks for bugs that no test has found yet.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    services: *services
+
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@v7
+      with:
+        python-version: "3.14"
+    - name: Test with new examples
+      run: |
+        sudo apt install -y mysql-client
+        python -m pip install tox
+        tox -e py314-djlatest-sqlite,py314-djlatest-postgresql,py314-djlatest-mysql,py314-djlatest-oracle -- --hypothesis-profile=explore tests/test_round_trip.py
