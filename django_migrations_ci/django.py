@@ -163,9 +163,7 @@ def load(connection, input_file, storage, *, verbosity=1):
         sql = f.read().decode()
     with connection.cursor() as cursor:
         if connection.vendor == "sqlite":
-            # sqlite3 can't use execute() to run many statements, it fails with
-            # sqlite3.Warning: You can only execute one statement at a time.
-            cursor.executescript(sql)
+            _get_db_backend(connection).load(connection, sql)
         elif connection.vendor == "postgresql":
             cursor.execute(_get_db_backend(connection).loadable_sql(connection, sql))
         elif connection.vendor == "oracle":
