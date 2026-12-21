@@ -189,8 +189,10 @@ In the past, I tried to optimize that on Django core, but learnt it's a [running
 
 PostgreSQL and MySQL dumps run their client tools, `pg_dump` and
 `mysqldump`, so they must be installed. They connect with the same settings as
-`manage.py dbshell`, including a Unix socket when `HOST` is empty. sqlite3
-dumps don't need the `sqlite3` tool.
+`manage.py dbshell`, including a Unix socket when `HOST` is empty.
+
+sqlite3 needs no tool: its cache is a copy of the database file, made by SQLite
+itself. A cache that an older version of `migrateci` made, as SQL, still loads.
 
 Django default run sqlite3 tests as in memory database and does not work because
 `migrateci` runs in a different process. Add a test database name to settings,

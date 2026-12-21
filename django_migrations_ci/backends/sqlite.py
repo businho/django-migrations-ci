@@ -1,15 +1,36 @@
+import contextlib
 import os
+import sqlite3
+import tempfile
+
+# The first bytes of a SQLite database file.
+FILE_HEADER = b"SQLite format 3\x00"
 
 
 def dump(connection, output_file):
-    # The Python sqlite3 module dumps the database itself: the sqlite3 command
-    # line tool isn't needed.
+    # A copy of the database file, made by SQLite itself. A dump as SQL isn't
+    # exact: SQLite writes a float far from 1 with one digit less than it has,
+    # and cuts a text at its first NUL character.
     connection.ensure_connection()
-    with open(output_file, "w", encoding="utf-8") as f:
-        f.writelines(f"{line}\n" for line in connection.connection.iterdump())
+    with contextlib.closing(sqlite3.connect(output_file)) as output:
+        connection.connection.backup(output)
 
 
-def load(connection, sql):
+def load(connection, content):
+    if not content.startswith(FILE_HEADER):
+        # A dump as SQL, which is what older versions wrote to the cache.
+        _load_sql(connection, content.decode())
+        return
+
+    connection.ensure_connection()
+    with tempfile.NamedTemporaryFile(prefix="migrateci", suffix=".sqlite3") as f:
+        f.write(content)
+        f.flush()
+        with contextlib.closing(sqlite3.connect(f.name)) as source:
+            source.backup(connection.connection)
+
+
+def _load_sql(connection, sql):
     # The dump creates and fills the tables in name order, so a table can come
     # before the tables it references: with foreign keys on, its rows fail
     # with "no such table".
