@@ -1,12 +1,12 @@
 import os
 
-from django_migrations_ci import shell
-
 
 def dump(connection, output_file):
-    stdout = shell.exec_client(connection, "sqlite3", parameters=[".dump"])
-    with open(output_file, "wb") as f:
-        f.write(stdout)
+    # The Python sqlite3 module dumps the database itself: the sqlite3 command
+    # line tool isn't needed.
+    connection.ensure_connection()
+    with open(output_file, "w", encoding="utf-8") as f:
+        f.writelines(f"{line}\n" for line in connection.connection.iterdump())
 
 
 def database_exists(connection, database_name):

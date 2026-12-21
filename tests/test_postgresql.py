@@ -27,3 +27,13 @@ def test_loadable_sql_keeps_transaction_timeout_on_postgresql_17():
         "SET client_encoding = 'UTF8';\n"
         "INSERT INTO public.testapp_bus VALUES (1, 'BUS3R');"
     )
+
+
+def test_loadable_sql_keeps_backslash_lines_in_values():
+    connection = SimpleNamespace(pg_version=170006)
+    sql = (
+        "INSERT INTO public.testapp_bus VALUES\n"
+        "\t(1, 'line\n\\restrict-ish'),\n"
+        "\t(2, 'line\n\\restrict abc');"
+    )
+    assert postgresql.loadable_sql(connection, sql) == sql

@@ -4,6 +4,7 @@ import itertools
 import logging
 import os
 import re
+import shutil
 import tempfile
 from contextlib import contextmanager
 
@@ -158,8 +159,8 @@ def load(connection, input_file, storage, *, verbosity=1):
     if verbosity:
         db_name = connection.settings_dict["NAME"]
         logger.info(f"Load {input_file} to {db_name}")
-    with storage.open(input_file, "r") as f:
-        sql = f.read()
+    with storage.open(input_file, "rb") as f:
+        sql = f.read().decode()
     with connection.cursor() as cursor:
         if connection.vendor == "sqlite":
             # sqlite3 can't use execute() to run many statements, it fails with
@@ -185,12 +186,12 @@ def dump(connection, output_file, storage, *, verbosity=1):
         backend.dump(connection, tmp_sql_fp.name)
         tmp_sql_fp.flush()
 
-        # Copy it to the storage.
+        # Copy it to the storage in chunks.
         with (
-            open(tmp_sql_fp.name) as input_fp,
-            storage.open(output_file, "w") as output_fp,
+            open(tmp_sql_fp.name, "rb") as input_fp,
+            storage.open(output_file, "wb") as output_fp,
         ):
-            output_fp.write(input_fp.read())
+            shutil.copyfileobj(input_fp, output_fp)
 
 
 def hash_files(depth=0):
@@ -211,7 +212,7 @@ def hash_files(depth=0):
 
         # Calculate checksum for each migration to limit memory usage.
         with open(filename, "rb") as f:
-            checksum = hashlib.md5(f.read()).hexdigest()
+            checksum = hashlib.md5(f.read(), usedforsecurity=False).hexdigest()
 
         app_checksums = checksums.setdefault(app_label, [])
         app_checksums.append(checksum)
@@ -225,7 +226,7 @@ def hash_files(depth=0):
                 remaining_checksums = copy_checksums[app_label][:-1]
                 copy_checksums[app_label] = remaining_checksums
 
-            checksum = hashlib.md5()
+            checksum = hashlib.md5(usedforsecurity=False)
             # Sort apps to be deterministic.
             # Django enforce migration dependencies ordering, but it is not
             # deterministic for migrations without direct dependency.
