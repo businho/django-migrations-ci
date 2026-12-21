@@ -2,19 +2,10 @@ import logging
 from pathlib import Path
 
 from django.conf import settings as django_settings
+from django.core.files.storage import FileSystemStorage
 from django.core.management.base import BaseCommand, CommandError
+from django.test.runner import get_max_test_processes
 from django.utils.module_loading import import_string
-
-try:
-    from django.test.runner import get_max_test_processes  # type: ignore[attr-defined]
-except ImportError:
-    # Django<4
-    def get_max_test_processes() -> int:
-        raise CommandError(
-            "Django<4 do not implement get_max_test_processes."
-            " Use --parallel $(nproc) to not depend on this.",
-        )
-
 
 from django_migrations_ci import django
 from django_migrations_ci.conf import settings
@@ -72,35 +63,11 @@ class Command(BaseCommand):
         elif parallel is not None:
             parallel = int(parallel)
 
-        if (
-            hasattr(django_settings, "STORAGES")
-            and "default" in django_settings.STORAGES
-        ):
-            default_file_storage = django_settings.STORAGES["default"].get(
-                "BACKEND", "django.core.files.storage.FileSystemStorage"
-            )
-        else:
-            # Django < 5.0
-            default_file_storage = getattr(
-                django_settings,
-                "DEFAULT_FILE_STORAGE",
-                "django.core.files.storage.FileSystemStorage",
-            )
-
-        storage_class = import_string(storage_class or default_file_storage)
-        default_storage_class = import_string(
-            "django.core.files.storage.FileSystemStorage",
-        )
-        if issubclass(storage_class, default_storage_class):
-            if not location:
-                location = "~/.migrateci"
-            location_path = Path(location).expanduser()
-            location_path.mkdir(parents=True, exist_ok=True)
-            location = str(location_path)
-
+        storage_class, storage_options = _storage_config(storage_class, location)
         if verbosity >= 2:
+            location = storage_options.get("location")
             logger.info(f"Using storage {storage_class=} on {location=}.")
-        storage = storage_class(location=location)
+        storage = storage_class(**storage_options)
 
         _, files = storage.listdir("")
         files = set(files)
@@ -206,3 +173,27 @@ class Command(BaseCommand):
 
 def _migration_filename(connection, checksum):
     return f"migrateci-{connection.vendor}-{connection.alias}-{checksum}"
+
+
+def _storage_config(storage, location):
+    """Return the storage class and its options.
+
+    `storage` is a key of the STORAGES setting or the path of a storage class.
+    """
+    storage = storage or "default"
+    if storage in django_settings.STORAGES:
+        config = django_settings.STORAGES[storage]
+        storage_class = import_string(config["BACKEND"])
+        options = dict(config.get("OPTIONS", {}))
+        if location:
+            options["location"] = location
+    else:
+        storage_class = import_string(storage)
+        options = {"location": location}
+
+    if issubclass(storage_class, FileSystemStorage):
+        location_path = Path(options.get("location") or "~/.migrateci").expanduser()
+        location_path.mkdir(parents=True, exist_ok=True)
+        options["location"] = str(location_path)
+
+    return storage_class, options

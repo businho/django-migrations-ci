@@ -4,10 +4,12 @@ from pathlib import Path
 from typing import ClassVar
 
 import pytest
+from django.conf import settings
 from django.core.files.storage import FileSystemStorage
 from django.core.management import execute_from_command_line
 from django.db import connections
 from django.db.utils import OperationalError
+from django.test import override_settings
 
 from django_migrations_ci import django
 
@@ -175,6 +177,24 @@ def test_default_location(mocker, tmpdir):
     cli(storage="tests.test_migrateci_command.StorageSpy")
     expected_path = Path("~/.migrateci").expanduser()
     assert StorageSpy.initialized_with[0] == str(expected_path)
+
+
+@pytest.mark.parametrize("location", [None, "other"])
+def test_storages_alias(tmpdir, location):
+    storages = {
+        **settings.STORAGES,
+        "migrateci": {
+            "BACKEND": "tests.test_migrateci_command.StorageSpy",
+            "OPTIONS": {"location": str(tmpdir / "cache")},
+        },
+    }
+    if location:
+        location = str(tmpdir / location)
+    with override_settings(STORAGES=storages):
+        cli(storage="migrateci", location=location)
+    expected_location = location or str(tmpdir / "cache")
+    assert StorageSpy.initialized_with[-1] == expected_location
+    assert any(Path(expected_location).glob("migrateci-*"))
 
 
 def test_recreate_db(tmpdir):

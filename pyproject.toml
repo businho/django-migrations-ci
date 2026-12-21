@@ -1,39 +1,60 @@
-[tool.poetry]
+[project]
 name = "django-migrations-ci"
-version = "0.0.0"
+dynamic = ["version"]
 description = "Django migrations CI optimization"
-authors = ["Iuri de Silvio <iurisilvio@gmail.com>"]
+authors = [{ name = "Iuri de Silvio", email = "iurisilvio@gmail.com" }]
 readme = "README.md"
-packages = [{include = "django_migrations_ci"}]
-classifiers = [ "Development Status :: 4 - Beta", "Intended Audience :: Developers", "Operating System :: OS Independent", "Framework :: Django", "Programming Language :: Python :: 3", "Programming Language :: Python :: 3 :: Only", "Topic :: Software Development :: Libraries :: Python Modules",]
+requires-python = ">=3.10"
+dependencies = ["django>=5.2,<7"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Framework :: Django",
+    "Framework :: Django :: 5.2",
+    "Framework :: Django :: 6.0",
+    "Framework :: Django :: 6.1",
+    "Framework :: Pytest",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
 
-[tool.poetry.urls]
+[project.urls]
 Homepage = "https://github.com/businho/django-migrations-ci"
 
+[project.entry-points.pytest11]
+migrateci = "django_migrations_ci.pytest_plugin"
+
+[dependency-groups]
+dev = [
+    "mysqlclient>=2.3",
+    "psycopg2>=2.9.10",
+    "pytest>=9.0",
+    "pytest-cov>=7.0",
+    "pytest-mock>=3.15",
+    "ruff",
+]
+
 [build-system]
-requires = ["poetry-core>=1,<2", "poetry-dynamic-versioning"]
+requires = ["poetry-core>=2,<3", "poetry-dynamic-versioning>=1,<2"]
 build-backend = "poetry_dynamic_versioning.backend"
 
-[tool.poetry.dependencies]
-python = "^3.8"
-django = "^4 || ^5 || ^6"
-
-[tool.poetry.group.dev.dependencies]
-mysqlclient = "^2.1.1"
-psycopg2 = "^2.9.5"
-pytest = "^7.2.0"
-pytest-cov = "^4.0.0"
-pytest-mock = "^3.10.0"
-ruff = "*"
+[tool.poetry]
+# The version comes from the git tag, through poetry-dynamic-versioning.
+packages = [{ include = "django_migrations_ci" }]
+version = "0.0.0"
 
 [tool.poetry-dynamic-versioning]
 enable = true
 
 [tool.pytest.ini_options]
 addopts = "--capture=no --cov=django_migrations_ci --cov-report term --cov-report xml"
-
-[tool.poetry.plugins]
-pytest11 = { migrateci = "django_migrations_ci.pytest_plugin" }
 
 [tool.coverage.run]
 branch = true
