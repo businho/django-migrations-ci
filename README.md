@@ -191,6 +191,12 @@ PostgreSQL and MySQL dumps run their client tools, `pg_dump` and
 `mysqldump`, so they must be installed. They connect with the same settings as
 `manage.py dbshell`, including a Unix socket when `HOST` is empty.
 
+A MySQL server with GTIDs, which MySQL 9.7 has by default, refuses a dump with
+the GTIDs of the server, so `migrateci` leaves them out. Django's clone of a
+test database fails on these servers for the same reason, so there `migrateci`
+copies the database itself to run tests in parallel, with `mysqldump` and
+`mysql`.
+
 sqlite3 needs no tool: its cache is a copy of the database file, made by SQLite
 itself. A cache that an older version of `migrateci` made, as SQL, still loads.
 

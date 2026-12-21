@@ -173,10 +173,12 @@ class StorageSpy(FileSystemStorage):
         self.initialized_with.append(location)
 
 
-def test_default_location(mocker, tmpdir):
+def test_default_location(monkeypatch, tmpdir):
+    # Not the home of who runs the tests, where a cache of another run can be.
+    monkeypatch.setenv("HOME", str(tmpdir))
     cli(storage="tests.test_migrateci_command.StorageSpy")
-    expected_path = Path("~/.migrateci").expanduser()
-    assert StorageSpy.initialized_with[0] == str(expected_path)
+    assert StorageSpy.initialized_with[0] == str(tmpdir / ".migrateci")
+    assert any((tmpdir / ".migrateci").listdir())
 
 
 @pytest.mark.parametrize("location", [None, "other"])
