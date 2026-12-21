@@ -126,6 +126,9 @@ ignore = [
 [tool.ruff.lint.extend-per-file-ignores]
 "example/app/migrations/*" = ["RUF012"]
 "tests/testapp/migrations/*" = ["RUF012"]
+"tests/richapp/migrations/*" = ["RUF012"]
+# Django declares model options in a Meta class with list attributes.
+"tests/richapp/models.py" = ["D106", "RUF012"]
 # Django's generated manage.py imports Django inside main().
 "manage.py" = ["PLC0415"]
 "example/manage.py" = ["PLC0415"]
