@@ -63,6 +63,9 @@ def setup_test_db(*, verbosity=1):
         verbosity=verbosity,
         interactive=False,
         keepdb=True,
+        # Django reads every row of the database to memory here, for tests that
+        # run in this process to roll back to. No tests run in this process.
+        serialized_aliases=[],
     )
 
     # Django setup_databases change original settings and don't care about it
@@ -163,9 +166,7 @@ def load(connection, input_file, storage, *, verbosity=1):
         sql = f.read().decode()
     with connection.cursor() as cursor:
         if connection.vendor == "sqlite":
-            # sqlite3 can't use execute() to run many statements, it fails with
-            # sqlite3.Warning: You can only execute one statement at a time.
-            cursor.executescript(sql)
+            _get_db_backend(connection).load(connection, sql)
         elif connection.vendor == "postgresql":
             cursor.execute(_get_db_backend(connection).loadable_sql(connection, sql))
         elif connection.vendor == "oracle":

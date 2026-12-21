@@ -50,6 +50,20 @@ def drop_postgresql_test_databases():
 
 
 @pytest.fixture(autouse=True)
+def drop_mysql_test_databases():
+    for connection in django.get_unique_connections():
+        if connection.vendor != "mysql":
+            continue
+        with connection.cursor() as cursor:
+            cursor.execute("SHOW DATABASES")
+            dbs = {db for (db,) in cursor.fetchall()}
+
+        for db in dbs:
+            if db.startswith("test_"):
+                connection.creation._destroy_test_db(db, verbosity=True)
+
+
+@pytest.fixture(autouse=True)
 def drop_oracle_test_user():
     for connection in django.get_unique_connections():
         if connection.vendor != "oracle":
@@ -71,6 +85,7 @@ def drop_oracle_test_user():
 def drop_test_databases(
     remove_sqlite3_files,
     drop_postgresql_test_databases,
+    drop_mysql_test_databases,
     drop_oracle_test_user,
 ):
     pass

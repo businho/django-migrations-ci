@@ -127,6 +127,7 @@ def test_mysql_dump_without_host():
         "--user=root",
         "test_db",
         "--result-file=/path/to/dump.sql",
+        "--hex-blob",
     ]
     assert env is None
 
@@ -145,5 +146,6 @@ def test_mysql_dump_with_socket_and_password():
         "--socket=/var/run/mysqld/mysqld.sock",
         "test_db",
         "--result-file=/path/to/dump.sql",
+        "--hex-blob",
     ]
     assert env == {"MYSQL_PWD": "secret"}
