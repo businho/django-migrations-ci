@@ -37,3 +37,22 @@ def test_loadable_sql_keeps_backslash_lines_in_values():
         "\t(2, 'line\n\\restrict abc');"
     )
     assert postgresql.loadable_sql(connection, sql) == sql
+
+
+def test_loadable_sql_only_changes_the_header():
+    connection = SimpleNamespace(pg_version=140019)
+    rows = (
+        "INSERT INTO public.testapp_bus VALUES (1, 'a\r\nb\rc\x0cd\x1ce\n"
+        "\\restrict other\n"
+        "SET transaction_timeout = 0;\n"
+        "\\unrestrict other');"
+    )
+    sql = (
+        "--\n"
+        "\\restrict abc123\n"
+        "\n"
+        "SET transaction_timeout = 0;\n"
+        f"{rows}\n"
+        "\\unrestrict abc123\n"
+    )
+    assert postgresql.loadable_sql(connection, sql) == f"--\n\n{rows}\n"
