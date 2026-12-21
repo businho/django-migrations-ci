@@ -202,6 +202,11 @@ sequences, indexes, constraints, views, triggers, PL/SQL code, synonyms and
 comments, and fails with other objects, like materialized views. Django can't
 clone Oracle test databases, so parallel tests are not supported.
 
+Oracle only tells the next value of an identity column by giving it. So the
+dump takes the next value of each identity column that was used and restarts
+the column at that value. The dumped database gives the same ids as before, and
+the databases restored from the cache continue at the same ids.
+
 ## Database names for parallel tests
 
 Django test framework has a `--parallel N` flag to test with N parallel processes,

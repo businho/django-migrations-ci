@@ -6,7 +6,6 @@ build both and compare all that can be read from them, with an app made of
 what a dump is likely to get wrong, see tests/richapp.
 """
 
-import os
 import shutil
 from pathlib import Path
 
@@ -28,12 +27,6 @@ RICH_APPS = [
     "django.contrib.auth",
     "tests.richapp",
 ]
-
-ORACLE_IDENTITIES = (
-    "On Oracle the next ids can differ: the migrated database may skip to the "
-    "end of its sequence cache, and the restored one restarts after its "
-    "highest id, so it uses the ids of deleted rows again."
-)
 
 # When each migration ran and in which order. A new migration runs after the
 # ones in the cache, whatever its place in a run of all migrations.
@@ -70,12 +63,6 @@ def assert_same_database(actual, expected):
             assert actual_row == expected_row, f"{name}: a row"
 
     assert actual["native schema"] == expected["native schema"]
-
-
-def assert_same_next_ids(connection, actual, expected):
-    if connection.vendor == "oracle" and actual["next ids"] != expected["next ids"]:
-        # A known difference. All the rest was compared before this.
-        pytest.xfail(ORACLE_IDENTITIES)
     assert actual["next ids"] == expected["next ids"]
 
 
@@ -116,10 +103,8 @@ def test_restored_database_equals_migrated_database(mocker, tmpdir):
     # This time it all came from the cache.
     setup_test_db.assert_not_called()
     load.assert_called_once()
-    restored = snapshot(connection)
 
-    assert_same_database(restored, migrated)
-    assert_same_next_ids(connection, restored, migrated)
+    assert_same_database(snapshot(connection), migrated)
 
 
 @requires_clone
@@ -139,17 +124,9 @@ def test_cloned_databases_equal_migrated_database(tmpdir, is_pytest, suffixes):
     cli(location=tmpdir, parallel=2, pytest=is_pytest)
 
     for suffix in suffixes:
-        cloned = snapshot(connection, suffix=suffix)
-        assert_same_database(cloned, migrated)
-        assert_same_next_ids(connection, cloned, migrated)
+        assert_same_database(snapshot(connection, suffix=suffix), migrated)
 
 
-@pytest.mark.xfail(
-    os.getenv("DATABASES_MODULE") == "oracle",
-    raises=AssertionError,
-    strict=True,
-    reason=ORACLE_IDENTITIES,
-)
 def test_partial_cache_and_new_migration_equal_migrated_database(
     mocker,
     monkeypatch,
@@ -186,4 +163,3 @@ def test_partial_cache_and_new_migration_equal_migrated_database(
 
     # The new migration writes rows: their ids come from the restored sequences.
     assert_same_database(restored, migrated)
-    assert_same_next_ids(connection, restored, migrated)
