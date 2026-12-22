@@ -51,6 +51,19 @@ def test_shell_custom_env():
     assert stdout == b"BAR\n"
 
 
+def test_shell_stdin(tmp_path):
+    script = tmp_path / "script"
+    script.write_text("from a file")
+    with script.open("rb") as stdin:
+        stdout = shell.exec(_python("import sys; print(sys.stdin.read())"), stdin=stdin)
+    assert stdout == b"from a file\n"
+
+
+def test_shell_reads_nothing_without_stdin():
+    stdout = shell.exec(_python("import sys; print(repr(sys.stdin.read()))"))
+    assert stdout == b"''\n"
+
+
 def test_shell_args_are_not_parsed_by_a_shell():
     stdout = shell.exec([*_python("import sys; print(sys.argv[1])"), "a b; $FOO"])
     assert stdout == b"a b; $FOO\n"
@@ -69,8 +82,12 @@ def _connection(client, **settings_dict):
     return SimpleNamespace(client=client, settings_dict=settings_dict)
 
 
-def _dump_command(backend, connection):
-    with patch.object(shell, "exec") as exec_mock:
+def _dump_command(backend, connection, *, gtids=False):
+    with (
+        patch.object(shell, "exec") as exec_mock,
+        # It asks the server, and these connections have none.
+        patch.object(mysql, "has_gtids", return_value=gtids),
+    ):
         backend.dump(connection, "/path/to/dump.sql")
     (args, env), _ = exec_mock.call_args
     return args, env
@@ -149,3 +166,53 @@ def test_mysql_dump_with_socket_and_password():
         "--hex-blob",
     ]
     assert env == {"MYSQL_PWD": "secret"}
+
+
+def test_mysql_dump_of_a_server_with_gtids():
+    connection = _connection(MySQLClient, USER="root")
+    args, _ = _dump_command(mysql, connection, gtids=True)
+    assert args == [
+        "mysqldump",
+        "--user=root",
+        "test_db",
+        "--result-file=/path/to/dump.sql",
+        "--hex-blob",
+        "--loose-set-gtid-purged=OFF",
+    ]
+
+
+def test_mysql_copy_with_socket_and_password():
+    connection = _connection(
+        MySQLClient,
+        USER="root",
+        PASSWORD="secret",  # noqa: S106
+        HOST="/var/run/mysqld/mysqld.sock",
+    )
+    with (
+        patch.object(shell, "exec") as exec_mock,
+        patch.object(mysql, "has_gtids", return_value=True),
+    ):
+        mysql.copy(connection, "test_db", "test_db_1")
+
+    (dump_args, dump_env), _ = exec_mock.call_args_list[0]
+    dump_file = dump_args[4].removeprefix("--result-file=")
+    assert dump_args == [
+        "mysqldump",
+        "--user=root",
+        "--socket=/var/run/mysqld/mysqld.sock",
+        "test_db",
+        f"--result-file={dump_file}",
+        "--hex-blob",
+        "--loose-set-gtid-purged=OFF",
+        "--routines",
+        "--events",
+    ]
+    (load_args, load_env), load_kwargs = exec_mock.call_args_list[1]
+    assert load_args == [
+        "mysql",
+        "--user=root",
+        "--socket=/var/run/mysqld/mysqld.sock",
+        "test_db_1",
+    ]
+    assert load_kwargs["stdin"].name == dump_file
+    assert dump_env == load_env == {"MYSQL_PWD": "secret"}

@@ -1,3 +1,4 @@
+import functools
 import hashlib
 import importlib
 import itertools
@@ -80,6 +81,22 @@ def setup_test_db(*, verbosity=1):
 
 
 def clone_test_db(connection, parallel, is_pytest=False, *, verbosity=1):
+    backend = _get_db_backend(connection)
+    creation = connection.creation
+    own_copy = connection.vendor == "mysql" and backend.has_gtids(connection)
+    if own_copy:
+        # Django clones a database with a copy that fails on a server with
+        # GTIDs, see backend.copy.
+        creation._clone_db = functools.partial(backend.copy, connection)
+    try:
+        _clone_test_db(connection, parallel, is_pytest, verbosity=verbosity)
+    finally:
+        if own_copy:
+            # Back to the method of Django.
+            del creation._clone_db
+
+
+def _clone_test_db(connection, parallel, is_pytest, *, verbosity):
     for index in range(parallel):
         if is_pytest:
             # pytest-django use test_db_gwN, from 0 to N-1.
@@ -171,19 +188,15 @@ def load(connection, input_file, storage, *, verbosity=1):
         return
 
     sql = content.decode()
-    if connection.vendor == "oracle":
+    if connection.vendor in ("mysql", "oracle"):
         backend.load(connection, sql)
         return
 
     with connection.cursor() as cursor:
-        if connection.vendor == "postgresql":
-            cursor.execute(backend.loadable_sql(connection, sql))
-        else:
-            cursor.execute(sql)
-    if connection.vendor == "postgresql":
-        # The script of pg_dump empties the search_path of the session, and
-        # then no table is found by its name.
-        connection.close()
+        cursor.execute(backend.loadable_sql(connection, sql))
+    # The script of pg_dump empties the search_path of the session, and then no
+    # table is found by its name.
+    connection.close()
 
 
 def dump(connection, output_file, storage, *, verbosity=1):

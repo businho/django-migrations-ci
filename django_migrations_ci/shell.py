@@ -10,11 +10,12 @@ class MigrateCIShellException(Exception):
     pass
 
 
-def exec(args, env=None):
+def exec(args, env=None, *, stdin=None):
     """Run a command and return its stdout.
 
     It fails on a non-zero exit status. Anything the command writes to stderr
-    when it succeeds, like a warning, is logged.
+    when it succeeds, like a warning, is logged. `stdin` is a file for the
+    command to read, which reads nothing without it.
     """
     args = [str(arg) for arg in args]
     logger.info(f"Running shell command {shlex.join(args)}")
@@ -26,7 +27,7 @@ def exec(args, env=None):
     try:
         process = subprocess.run(  # noqa: S603
             args,
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL if stdin is None else stdin,
             capture_output=True,
             env=subprocess_env,
             check=False,
