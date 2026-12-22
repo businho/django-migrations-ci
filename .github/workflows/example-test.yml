@@ -42,15 +42,29 @@ jobs:
         python -m pip install -r requirements.txt
         python -m pip install ..
         python -m pip install "pytest-django${{ matrix.pytest-django }}"
+    # Each step checks in its output that it did what its name says. A grep
+    # that finds nothing fails the step.
     - name: Django migrate
       run: |
-        ./manage.py migrateci -v3 --parallel 2
+        ./manage.py migrateci -v3 --parallel 2 2>&1 | tee migrateci.log
+        # There is no cache yet, so the migrations run.
+        grep "Database cache does not exist." migrateci.log
+        grep "Applying app.0001_initial" migrateci.log
     - name: Django migrate again to reuse cache
       run: |
-        ./manage.py migrateci -v3 --parallel 2
+        ./manage.py migrateci -v3 --parallel 2 2>&1 | tee migrateci.log
+        # This time the database comes from the cache and no migration runs.
+        grep "Migrations cache found with checksum" migrateci.log
+        grep "Load migrateci-sqlite-default-" migrateci.log
+        if grep "Applying" migrateci.log; then exit 1; fi
     - name: Test with Django
       run: |
-        ./manage.py test -v3 --keepdb
+        ./manage.py test -v3 --keepdb 2>&1 | tee test.log
+        # The tests use the database that migrateci made.
+        grep "Using existing test database for alias 'default'" test.log
+        grep "No migrations to apply." test.log
     - name: Test with pytest-django
       run: |
-        pytest -vvv --migrateci --reuse-db -n 2
+        pytest -vvv --migrateci --reuse-db -n 2 2>&1 | tee pytest.log
+        grep "Migrations cache found with checksum" pytest.log
+        if grep "Applying" pytest.log; then exit 1; fi
