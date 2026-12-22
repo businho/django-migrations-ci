@@ -17,6 +17,16 @@ from django_migrations_ci import django, shell
 
 PG_RESTRICT = ("\\restrict ", "\\unrestrict ")
 
+# Where MySQL lists the code of a database, and the column with its name.
+MYSQL_CODE = {
+    "TRIGGERS": "TRIGGER_SCHEMA",
+    "ROUTINES": "ROUTINE_SCHEMA",
+    "PARAMETERS": "SPECIFIC_SCHEMA",
+    "EVENTS": "EVENT_SCHEMA",
+}
+# The columns of those lists that say when, not what.
+MYSQL_CODE_TIMES = {"CREATED", "LAST_ALTERED", "LAST_EXECUTED"}
+
 # The names Oracle gives to what was created without one: identity sequences,
 # constraints, hidden columns of indexes and LOB segments. Each has a number
 # that changes from a database to the next.
@@ -143,7 +153,7 @@ def _native_schema(connection):
             for name in names:
                 cursor.execute(f"SHOW CREATE TABLE {connection.ops.quote_name(name)}")
                 schema.append(cursor.fetchone())
-            return schema
+            return schema, _mysql_code(cursor)
 
     if connection.vendor == "postgresql":
         dump = shell.exec_client(
@@ -160,6 +170,26 @@ def _native_schema(connection):
 
     # Oracle has no tool to show a schema as text.
     return None
+
+
+def _mysql_code(cursor):
+    """Return the triggers, routines and events of the database of a cursor."""
+    code = {}
+    for table, schema_column in MYSQL_CODE.items():
+        cursor.execute(
+            f"SELECT * FROM information_schema.{table} "  # noqa: S608
+            f"WHERE {schema_column} = DATABASE()",
+        )
+        columns = [column[0].upper() for column in cursor.description]
+        kept = [
+            index
+            for index, column in enumerate(columns)
+            # A clone has another name.
+            if not column.endswith("_SCHEMA") and column not in MYSQL_CODE_TIMES
+        ]
+        rows = [tuple(row[index] for index in kept) for row in cursor.fetchall()]
+        code[table] = [columns[index] for index in kept], sorted(rows, key=repr)
+    return code
 
 
 def _next_ids(connection):

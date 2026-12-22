@@ -70,7 +70,8 @@ def test_snapshot_reads_the_rich_app(tmpdir):
     """Check the snapshot itself: it must see what the migrations wrote."""
     connection = connections["default"]
     cli(location=tmpdir)
-    tables = snapshot(connection)["tables"]
+    database = snapshot(connection)
+    tables = database["tables"]
 
     assert {
         "auth_permission",
@@ -88,6 +89,24 @@ def test_snapshot_reads_the_rich_app(tmpdir):
     _, depot_names = tables["richapp_depot_names"]["rows"]
     assert len(depot_names) == 4
     assert tables["richapp_vehicle"]["constraints"]
+
+    # The code of the database, see the migration that creates the view.
+    native_schema = repr(database["native schema"])
+    names = {
+        "mysql": [
+            "richapp_route_code",
+            "richapp_count_routes",
+            "richapp_double",
+            "richapp_cleanup",
+        ],
+        "postgresql": [
+            "FUNCTION public.richapp_route_code",
+            "TRIGGER richapp_route_code",
+        ],
+        "sqlite": ["TRIGGER richapp_route_code"],
+    }
+    for name in names.get(connection.vendor, []):
+        assert name in native_schema
 
 
 def test_restored_database_equals_migrated_database(mocker, tmpdir):

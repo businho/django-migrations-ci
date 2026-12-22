@@ -179,16 +179,20 @@ def load(connection, input_file, storage, *, verbosity=1):
     if verbosity:
         db_name = connection.settings_dict["NAME"]
         logger.info(f"Load {input_file} to {db_name}")
-    with storage.open(input_file, "rb") as f:
-        content = f.read()
     backend = _get_db_backend(connection)
+    with storage.open(input_file, "rb") as f:
+        if connection.vendor == "mysql":
+            # Its own client reads the file.
+            backend.load(connection, f)
+            return
+        content = f.read()
     if connection.vendor == "sqlite":
         # A copy of the database file, not text.
         backend.load(connection, content)
         return
 
     sql = content.decode()
-    if connection.vendor in ("mysql", "oracle"):
+    if connection.vendor == "oracle":
         backend.load(connection, sql)
         return
 
