@@ -5,6 +5,7 @@ dist/
 *.egg-info/
 .tox/
 .hypothesis/
+mutants/
 
 .coverage
 .python-version

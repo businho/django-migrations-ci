@@ -20,14 +20,14 @@ logger = logging.getLogger(__name__)
 def _get_db_backend(connection):
     vendor_map = {
         "mysql": "django_migrations_ci.backends.mysql",
-        "oracle": "django_migrations_ci.backends.oracle",
+        "oracle": "django_migrations_ci.backends.oracle",  # pragma: no mutate
         "postgresql": "django_migrations_ci.backends.postgresql",
         "sqlite": "django_migrations_ci.backends.sqlite",
     }
     return importlib.import_module(vendor_map[connection.vendor])
 
 
-def create_test_db(connection, *, keepdb=False, verbosity=1):
+def create_test_db(connection, *, keepdb=False, verbosity):
     backend = _get_db_backend(connection)
     test_database_name = connection.creation._get_test_db_name()
     database_created = not keepdb or not backend.database_exists(
@@ -38,7 +38,7 @@ def create_test_db(connection, *, keepdb=False, verbosity=1):
         autoclobber=True,
         keepdb=keepdb,
     )
-    if connection.vendor == "oracle":
+    if connection.vendor == "oracle":  # pragma: no mutate block
         backend.restore_user(connection)
     return database_name, database_created
 
@@ -47,22 +47,23 @@ def get_unique_connections():
     return [
         connection
         for connection in connections.all()
-        if not connection.settings_dict.get("TEST", {}).get("MIRROR")
+        # Django fills TEST and its MIRROR for every database.
+        if not connection.settings_dict["TEST"]["MIRROR"]
     ]
 
 
-def setup_test_db(*, verbosity=1):
+def setup_test_db(*, verbosity):
     # Based on https://github.com/django/django/blob/d62563cbb194c420f242bfced52b37d6638e67c6/django/test/runner.py#L1051-L1054
     unique_connections = get_unique_connections()
     database_names = {
         connection.alias: connection.settings_dict["NAME"]
         for connection in unique_connections
     }
-    aliases = list(database_names.keys())
     setup_databases(
-        aliases=aliases,
         verbosity=verbosity,
-        interactive=False,
+        # Django only asks before it drops a database, and with keepdb it
+        # drops none.
+        interactive=False,  # pragma: no mutate
         keepdb=True,
         # Django reads every row of the database to memory here, for tests that
         # run in this process to roll back to. No tests run in this process.
@@ -72,15 +73,12 @@ def setup_test_db(*, verbosity=1):
     # Django setup_databases change original settings and don't care about it
     # because it run the setup only one time and other parts of testing understand that.
     for connection in unique_connections:
-        database_name = database_names[connection.alias]
-        connection.close()
-        settings.DATABASES[connection.alias]["NAME"] = database_name
-        connection.settings_dict["NAME"] = database_name
-        if connection.vendor == "oracle":
+        _use_database(connection, database_names[connection.alias])
+        if connection.vendor == "oracle":  # pragma: no mutate block
             _get_db_backend(connection).restore_user(connection)
 
 
-def clone_test_db(connection, parallel, is_pytest=False, *, verbosity=1):
+def clone_test_db(connection, parallel, is_pytest=False, *, verbosity):
     backend = _get_db_backend(connection)
     creation = connection.creation
     own_copy = connection.vendor == "mysql" and backend.has_gtids(connection)
@@ -108,11 +106,8 @@ def _clone_test_db(connection, parallel, is_pytest, *, verbosity):
             # e.g. test_db_1, test_db_2, ...
             suffix = f"{index + 1}"
 
-        connection.creation.clone_test_db(
-            suffix=suffix,
-            verbosity=verbosity,
-            keepdb=False,
-        )
+        # Without keepdb: a clone of another run is replaced.
+        connection.creation.clone_test_db(suffix=suffix, verbosity=verbosity)
 
         if connection.vendor == "sqlite":
             settings_dict = connection.creation.get_test_db_clone_settings(suffix)
@@ -138,34 +133,40 @@ def test_db(connection, suffix=""):  # noqa: PT028
 
     # Django clone_test_db trust setup_databases already changed original settings,
     # so I have to do that here.
+    db_name = connection.settings_dict["NAME"]
+    _use_database(connection, _test_db_name(connection, suffix))
     try:
-        test_db_name = connection.settings_dict["TEST"]["NAME"]
-    except KeyError:
-        test_db_name = None
+        yield
+    finally:
+        _use_database(connection, db_name)
 
-    if not test_db_name:
-        test_db_name = connection.creation._get_test_db_name()
 
+def _test_db_name(connection, suffix):
+    """Return the name of the test database, or of a clone of it."""
+    # TEST["NAME"] of the settings, or the name Django makes when it isn't set.
+    test_db_name = connection.creation._get_test_db_name()
     if suffix:
         if connection.vendor == "sqlite":
             test_db_name = _transform_sqlite_db_name(test_db_name, suffix=suffix)
         else:
             test_db_name += f"_{suffix}"
+    return test_db_name
 
-    db_name = connection.settings_dict["NAME"]
-    connection.settings_dict["NAME"] = test_db_name
-    settings.DATABASES[connection.alias]["NAME"] = test_db_name
+
+def _use_database(connection, name):
+    """Make the next query of the connection go to another database."""
+    # In both, as Django does when it creates a test database. They are the
+    # same dict, unless the project replaced its settings after the connection
+    # was made.
+    for settings_dict in (
+        settings.DATABASES[connection.alias],
+        connection.settings_dict,
+    ):
+        settings_dict["NAME"] = name
     connection.close()
 
-    try:
-        yield
-    finally:
-        connection.settings_dict["NAME"] = db_name
-        settings.DATABASES[connection.alias]["NAME"] = db_name
-        connection.close()
 
-
-def _transform_sqlite_db_name(db_name, *, suffix=""):
+def _transform_sqlite_db_name(db_name, *, suffix):
     if suffix:
         # The name Django clone_test_db gives: db.sqlite3 to db_1.sqlite3,
         # with the same os.path.splitext.
@@ -175,12 +176,13 @@ def _transform_sqlite_db_name(db_name, *, suffix=""):
     return _fix_sqlite_pytest_suffix(db_name)
 
 
-def load(connection, input_file, storage, *, verbosity=1):
+def load(connection, input_file, storage, *, verbosity):
     if verbosity:
         db_name = connection.settings_dict["NAME"]
         logger.info(f"Load {input_file} to {db_name}")
     backend = _get_db_backend(connection)
-    with storage.open(input_file, "rb") as f:
+    # As bytes, which is how a storage opens a file when not told how.
+    with storage.open(input_file) as f:
         if connection.vendor == "mysql":
             # Its own client reads the file.
             backend.load(connection, f)
@@ -192,7 +194,7 @@ def load(connection, input_file, storage, *, verbosity=1):
         return
 
     sql = content.decode()
-    if connection.vendor == "oracle":
+    if connection.vendor == "oracle":  # pragma: no mutate block
         backend.load(connection, sql)
         return
 
@@ -203,7 +205,7 @@ def load(connection, input_file, storage, *, verbosity=1):
     connection.close()
 
 
-def dump(connection, output_file, storage, *, verbosity=1):
+def dump(connection, output_file, storage, *, verbosity):
     if verbosity:
         db_name = connection.settings_dict["NAME"]
         logger.info(f"Dump {db_name} to {output_file}.")

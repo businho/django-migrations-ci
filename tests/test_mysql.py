@@ -88,6 +88,30 @@ def test_code_options(connection):
     assert mysql.code_options(connection, database_name) == ["--routines", "--events"]
 
 
+def test_has_gtids(connection):
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT @@GLOBAL.gtid_mode")
+        (gtid_mode,) = cursor.fetchone()
+    assert mysql.has_gtids(connection) is (gtid_mode != "OFF")
+
+
+@pytest.mark.parametrize(
+    "row,expected",
+    [
+        (("gtid_mode", "OFF"), False),
+        (("gtid_mode", "ON"), True),
+        (("gtid_mode", "ON_PERMISSIVE"), True),
+        # MariaDB has no such variable.
+        (None, False),
+    ],
+)
+def test_has_gtids_of_each_server(mocker, row, expected):
+    """With the answer of each kind of server, as the tests run on one."""
+    server = mocker.MagicMock()
+    server.cursor.return_value.__enter__.return_value.fetchone.return_value = row
+    assert mysql.has_gtids(server) is expected
+
+
 def test_dump_has_no_gtids(connection, tmp_path):
     """It is about a server with GTIDs: without them mysqldump writes none."""
     dump_file = tmp_path / "dump.sql"
@@ -100,6 +124,7 @@ def test_copy(connection, table_with_trigger):
     target = f"{source}_copy"
     quoted_target = connection.ops.quote_name(target)
     with connection.cursor() as cursor:
+        cursor.execute("CREATE PROCEDURE noop() SELECT 1")
         cursor.execute(f"DROP DATABASE IF EXISTS {quoted_target}")
         cursor.execute(f"CREATE DATABASE {quoted_target}")
     try:
@@ -109,6 +134,8 @@ def test_copy(connection, table_with_trigger):
             (1, b"\x00\xff", 7),
             (2, None, 7),
         )
+        # And the procedure, which mysqldump only writes when asked to.
+        assert mysql.code_options(connection, target) == ["--routines"]
     finally:
         with connection.cursor() as cursor:
             cursor.execute(f"DROP DATABASE {quoted_target}")

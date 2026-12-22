@@ -246,3 +246,24 @@ from 0 to N-1.
 
 * On sqlite3, a `db.sqlite3` generate `db.sqlite3_gwN` files.
 * On other databases, a `db` generate `test_db_gwN`.
+
+## Mutation tests
+
+`tox -e mutation` checks the tests themselves. [mutmut](https://github.com/boxed/mutmut)
+changes the code of the package, a piece at a time, and each change has to make a test fail.
+A change that no test notices is printed at the end, and the run fails.
+
+It runs the tests on sqlite, PostgreSQL and MySQL, one after the other: each database only
+tries the changes that the ones before didn't notice. It takes 10 minutes on a fast machine
+and about 15 minutes in CI, which runs it on every pull request.
+
+For a change that is left, write the test that notices it. When no test could, because the
+changed code does the same as the original, mark the line with `# pragma: no mutate` and say
+why in a comment.
+
+What it doesn't cover yet:
+
+* Oracle, where each test takes more than 10 seconds.
+* Functions with a decorator, such as a context manager: mutmut doesn't change them.
+* The pytest plugin when it runs in another process: only the tests that call it in the
+  process of the test count.

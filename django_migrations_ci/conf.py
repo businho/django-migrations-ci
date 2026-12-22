@@ -2,7 +2,7 @@ from django.conf import settings as django_settings
 from django.utils.functional import SimpleLazyObject
 
 
-def _setting(setting, default=None):
+def _setting(setting, default):
     return getattr(django_settings, setting, default)
 
 

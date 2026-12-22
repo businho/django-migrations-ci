@@ -42,3 +42,9 @@ def test_load_cache_as_sql_of_older_versions():
         with connection.cursor() as cursor:
             cursor.execute("SELECT parent_id FROM child")
             assert cursor.fetchall() == [(1,)]
+
+
+def test_clones_for_django_keep_the_names_that_django_gives(mocker, tmpdir):
+    rename = mocker.spy(os, "rename")
+    cli(location=tmpdir, parallel=1)
+    rename.assert_not_called()

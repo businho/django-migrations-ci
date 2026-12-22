@@ -143,3 +143,22 @@ ignore = [
 "example/manage.py" = ["PLC0415"]
 # Queries are built with names from the data dictionary, not user input.
 "django_migrations_ci/backends/oracle.py" = ["S608"]
+# A script: it runs mutmut and prints its report.
+"tests/mutation.py" = ["S603", "T201"]
+
+[tool.mutmut]
+source_paths = ["django_migrations_ci"]
+# Not Oracle yet, where each test takes more than 10 seconds: not its backend,
+# and not what the other files do only on Oracle, which has a pragma there.
+do_not_mutate = ["django_migrations_ci/backends/oracle.py"]
+pytest_add_cli_args_test_selection = ["tests/"]
+pytest_add_cli_args = ["--no-cov", "-p", "no:cacheprovider"]
+do_not_mutate_patterns = [
+    # The name of a temporary file is only for a person who finds the file.
+    'tempfile\.',
+    # MySQL reads these queries the same in lower case and in upper case.
+    '"(SELECT 1 FROM information_schema|SHOW GLOBAL VARIABLES)',
+]
+# The tests leave database connections open, which a fork would share: each
+# mutant runs in a process that never ran a test.
+process_isolation = "forkserver"

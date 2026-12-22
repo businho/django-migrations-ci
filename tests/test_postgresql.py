@@ -20,7 +20,8 @@ def test_loadable_sql_before_postgresql_17():
 
 
 def test_loadable_sql_keeps_transaction_timeout_on_postgresql_17():
-    connection = SimpleNamespace(pg_version=170006)
+    # 17.0, the first release with it.
+    connection = SimpleNamespace(pg_version=170000)
     assert postgresql.loadable_sql(connection, DUMP) == (
         "SET statement_timeout = 0;\n"
         "SET transaction_timeout = 0;\n"
@@ -56,3 +57,16 @@ def test_loadable_sql_only_changes_the_header():
         "\\unrestrict abc123\n"
     )
     assert postgresql.loadable_sql(connection, sql) == f"--\n\n{rows}\n"
+
+
+def test_loadable_sql_of_a_dump_with_no_objects():
+    connection = SimpleNamespace(pg_version=170000)
+    sql = "--\n-- PostgreSQL database dump\n--\n\nSET statement_timeout = 0;\n"
+    assert postgresql.loadable_sql(connection, sql) == sql
+
+
+def test_loadable_sql_of_a_dump_without_restrict():
+    """What pg_dump wrote before 17.6. Its blank lines stay."""
+    connection = SimpleNamespace(pg_version=170000)
+    sql = "SET statement_timeout = 0;\n\nCREATE TABLE a ();\n\nCREATE TABLE b ();\n"
+    assert postgresql.loadable_sql(connection, sql) == sql

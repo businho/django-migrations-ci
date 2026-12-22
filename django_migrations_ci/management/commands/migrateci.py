@@ -1,4 +1,5 @@
 import logging
+import sys
 from pathlib import Path
 
 from django.conf import settings as django_settings
@@ -11,6 +12,20 @@ from django_migrations_ci import django
 from django_migrations_ci.conf import settings
 
 logger = logging.getLogger(__name__)
+
+
+class _StderrHandler(logging.StreamHandler):
+    """Log to the `sys.stderr` of the moment, as `logging.lastResort` does.
+
+    A test runner replaces `sys.stderr`, and closes the one it replaced.
+    """
+
+    def __init__(self):
+        logging.Handler.__init__(self)
+
+    @property
+    def stream(self):
+        return sys.stderr
 
 
 class Command(BaseCommand):
@@ -29,19 +44,21 @@ class Command(BaseCommand):
             default=settings.storage_class,
         )
         parser.add_argument("--depth", type=int, default=settings.depth)
-        parser.add_argument("--reuse-db", action="store_true", default=False)
+        parser.add_argument("--reuse-db", action="store_true")
         parser.add_argument(
             "--checksum",
             dest="only_print_checksum",
             action="store_true",
-            default=False,
             help="Prints the current checksum and exits.",
         )
 
-    def _setup_logging(self):
+    def _setup_logging(self, verbosity):
         lib_logger = logging.getLogger("django_migrations_ci")
-        lib_logger.setLevel(logging.INFO)
-        lib_logger.addHandler(logging.StreamHandler())
+        # With verbosity 0, only what a dump tool warns about.
+        lib_logger.setLevel(logging.INFO if verbosity else logging.WARNING)
+        # Only one, when the command runs again in the same process.
+        if not any(isinstance(h, _StderrHandler) for h in lib_logger.handlers):
+            lib_logger.addHandler(_StderrHandler())
 
     def handle(
         self,
@@ -56,7 +73,7 @@ class Command(BaseCommand):
         only_print_checksum,
         **options,
     ):
-        self._setup_logging()
+        self._setup_logging(verbosity)
 
         if parallel == "auto":
             parallel = get_max_test_processes()
@@ -123,7 +140,8 @@ class Command(BaseCommand):
 
         else:
             cached_checksum = None
-            cached_files = None
+            # Only whether it is empty is used.
+            cached_files = None  # pragma: no mutate
             if verbosity:
                 logger.info("Database cache does not exist.")
 
@@ -133,7 +151,10 @@ class Command(BaseCommand):
                 verbosity=verbosity,
                 keepdb=reuse_db,
             )
-            if cached_files and db_created:
+            if not db_created:
+                if verbosity >= 2:
+                    logger.info(f"Reusing database {database_name}.")
+            elif cached_files:
                 cached_file = cached_files[connection.alias]
                 with django.test_db(connection):
                     django.load(
@@ -142,8 +163,6 @@ class Command(BaseCommand):
                         storage,
                         verbosity=verbosity,
                     )
-            elif verbosity >= 2:
-                logger.info(f"Reusing database {database_name}.")
 
         if current_checksum != cached_checksum:
             if verbosity >= 2:
