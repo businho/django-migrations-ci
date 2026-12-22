@@ -1,9 +1,11 @@
+import io
 import os
 
 import pytest
-from django.db import DatabaseError, connections
+from django.core.files.storage import FileSystemStorage
+from django.db import connections
 
-from django_migrations_ci import django
+from django_migrations_ci import django, shell
 from django_migrations_ci.backends import mysql
 
 pytestmark = pytest.mark.skipif(
@@ -41,12 +43,49 @@ def _rows_after_an_insert(connection, database_name):
 
 def test_load_fails_when_a_statement_after_the_first_fails(connection):
     script = (
-        "CREATE TABLE loaded (id int);\n"
-        "INSERT INTO no_such_table VALUES (1);\n"
-        "CREATE TABLE not_loaded (id int);\n"
+        b"CREATE TABLE loaded (id int);\n"
+        b"INSERT INTO no_such_table VALUES (1);\n"
+        b"CREATE TABLE not_loaded (id int);\n"
     )
-    with pytest.raises(DatabaseError, match="no_such_table"):
-        mysql.load(connection, script)
+    with pytest.raises(shell.MigrateCIShellException, match="no_such_table"):
+        mysql.load(connection, io.BytesIO(script))
+
+
+def test_dump_and_load_a_trigger_and_the_table_after_it(
+    connection, table_with_trigger, tmp_path
+):
+    """A dump has each trigger after its table, between commands of the client."""
+    storage = FileSystemStorage(location=tmp_path)
+    with connection.cursor() as cursor:
+        cursor.execute("CREATE TABLE copied_after (id int PRIMARY KEY)")
+        cursor.execute("INSERT INTO copied_after VALUES (3)")
+        django.dump(connection, "dump", storage, verbosity=0)
+        cursor.execute("DROP TABLE copied, copied_after")
+
+        django.load(connection, "dump", storage, verbosity=0)
+
+        cursor.execute("SELECT id FROM copied_after")
+        assert cursor.fetchall() == ((3,),)
+    source = connection.settings_dict["NAME"]
+    assert _rows_after_an_insert(connection, source) == (
+        (1, b"\x00\xff", 7),
+        (2, None, 7),
+    )
+
+
+def test_code_options(connection):
+    database_name = connection.settings_dict["NAME"]
+    assert mysql.code_options(connection, database_name) == []
+
+    with connection.cursor() as cursor:
+        cursor.execute("CREATE PROCEDURE noop() SELECT 1")
+    assert mysql.code_options(connection, database_name) == ["--routines"]
+
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "CREATE EVENT far_ahead ON SCHEDULE AT '2100-01-01 00:00:00' DO SELECT 1"
+        )
+    assert mysql.code_options(connection, database_name) == ["--routines", "--events"]
 
 
 def test_dump_has_no_gtids(connection, tmp_path):

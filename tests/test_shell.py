@@ -82,11 +82,12 @@ def _connection(client, **settings_dict):
     return SimpleNamespace(client=client, settings_dict=settings_dict)
 
 
-def _dump_command(backend, connection, *, gtids=False):
+def _dump_command(backend, connection, *, gtids=False, code=()):
     with (
         patch.object(shell, "exec") as exec_mock,
-        # It asks the server, and these connections have none.
+        # They ask the server, and these connections have none.
         patch.object(mysql, "has_gtids", return_value=gtids),
+        patch.object(mysql, "code_options", return_value=list(code)),
     ):
         backend.dump(connection, "/path/to/dump.sql")
     (args, env), _ = exec_mock.call_args
@@ -181,6 +182,50 @@ def test_mysql_dump_of_a_server_with_gtids():
     ]
 
 
+def test_mysql_dump_of_a_database_with_routines_and_events():
+    connection = _connection(MySQLClient, USER="root")
+    args, _ = _dump_command(mysql, connection, code=["--routines", "--events"])
+    assert args == [
+        "mysqldump",
+        "--user=root",
+        "test_db",
+        "--result-file=/path/to/dump.sql",
+        "--hex-blob",
+        "--routines",
+        "--events",
+    ]
+
+
+def test_mysql_load_with_socket_and_password(tmp_path):
+    connection = _connection(
+        MySQLClient,
+        USER="root",
+        PASSWORD="secret",  # noqa: S106
+        HOST="/var/run/mysqld/mysqld.sock",
+    )
+    dump_file = tmp_path / "dump.sql"
+    dump_file.write_bytes(b"SELECT 1;\n")
+
+    def exec_spy(args, env, *, stdin):
+        assert stdin.read() == b"SELECT 1;\n"
+
+    with (
+        patch.object(shell, "exec", side_effect=exec_spy) as exec_mock,
+        dump_file.open("rb") as f,
+    ):
+        mysql.load(connection, f)
+
+    (args, env), _ = exec_mock.call_args
+    assert args == [
+        "mysql",
+        "--user=root",
+        "--socket=/var/run/mysqld/mysqld.sock",
+        "test_db",
+        "--binary-mode",
+    ]
+    assert env == {"MYSQL_PWD": "secret"}
+
+
 def test_mysql_copy_with_socket_and_password():
     connection = _connection(
         MySQLClient,
@@ -191,6 +236,7 @@ def test_mysql_copy_with_socket_and_password():
     with (
         patch.object(shell, "exec") as exec_mock,
         patch.object(mysql, "has_gtids", return_value=True),
+        patch.object(mysql, "code_options", return_value=["--routines"]),
     ):
         mysql.copy(connection, "test_db", "test_db_1")
 
@@ -203,9 +249,8 @@ def test_mysql_copy_with_socket_and_password():
         "test_db",
         f"--result-file={dump_file}",
         "--hex-blob",
-        "--loose-set-gtid-purged=OFF",
         "--routines",
-        "--events",
+        "--loose-set-gtid-purged=OFF",
     ]
     (load_args, load_env), load_kwargs = exec_mock.call_args_list[1]
     assert load_args == [
@@ -213,6 +258,7 @@ def test_mysql_copy_with_socket_and_password():
         "--user=root",
         "--socket=/var/run/mysqld/mysqld.sock",
         "test_db_1",
+        "--binary-mode",
     ]
     assert load_kwargs["stdin"].name == dump_file
     assert dump_env == load_env == {"MYSQL_PWD": "secret"}

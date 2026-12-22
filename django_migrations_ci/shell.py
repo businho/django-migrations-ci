@@ -45,7 +45,7 @@ def exec(args, env=None, *, stdin=None):
     return process.stdout
 
 
-def exec_client(connection, executable, *, options=(), parameters=()):
+def exec_client(connection, executable, *, options=(), parameters=(), stdin=None):
     """Run a database client with the connection args `manage.py dbshell` uses.
 
     Django leaves out empty settings, like HOST for a Unix socket, and passes
@@ -56,4 +56,4 @@ def exec_client(connection, executable, *, options=(), parameters=()):
         connection.settings_dict,
         [],
     )
-    return exec([executable, *options, *args[1:], *parameters], env)
+    return exec([executable, *options, *args[1:], *parameters], env, stdin=stdin)

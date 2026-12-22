@@ -192,8 +192,11 @@ and Oracle Database Free. They run on every change and also every week, because
 a new release of a database or of a dump tool can break `migrateci`.
 
 PostgreSQL and MySQL dumps run their client tools, `pg_dump` and
-`mysqldump`, so they must be installed. They connect with the same settings as
-`manage.py dbshell`, including a Unix socket when `HOST` is empty.
+`mysqldump`, so they must be installed. MySQL also needs the `mysql` client, to
+load the cache: around each trigger, procedure, function and event of the
+database, a dump has commands that only that client knows. The tools connect
+with the same settings as `manage.py dbshell`, including a Unix socket when
+`HOST` is empty.
 
 A MySQL server with GTIDs, which MySQL 9.7 has by default, refuses a dump with
 the GTIDs of the server, so `migrateci` leaves them out. Django's clone of a
