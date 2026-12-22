@@ -1,0 +1,36 @@
+# Checks the text of a pull request against what it changes: see AGENTS.md.
+
+name: Pull request
+
+on:
+  pull_request:
+    branches: [ "main" ]
+    # Also when its text is edited, which is what a failure here asks for.
+    types: [ "opened", "edited", "reopened", "synchronize" ]
+
+permissions:
+  contents: read
+
+jobs:
+  text:
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        # The merge of the pull request and its two parents: the first one is
+        # the base branch.
+        fetch-depth: 2
+        persist-credentials: false
+    - uses: actions/setup-python@v7
+      with:
+        python-version: "3.14"
+    - name: Check that the text names the tests that changed
+      env:
+        PULL_REQUEST_BODY: ${{ github.event.pull_request.body }}
+      run: |
+        # With the script of the base branch when it has one, so that a pull
+        # request is not judged by its own copy of the rules.
+        git show HEAD^1:tests/pull_request.py > "$RUNNER_TEMP/pull_request.py" \
+          || cp tests/pull_request.py "$RUNNER_TEMP/pull_request.py"
+        python "$RUNNER_TEMP/pull_request.py" HEAD^1
