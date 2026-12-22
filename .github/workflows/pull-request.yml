@@ -37,6 +37,9 @@ jobs:
         printf '%s' "$PULL_REQUEST_BODY" > "$RUNNER_TEMP/text.md"
         # With the script of the base branch when it has one, so that a pull
         # request is not judged by its own copy of the rules.
-        git show HEAD^1:tests/pull_request.py > "$RUNNER_TEMP/pull_request.py" \
-          || cp tests/pull_request.py "$RUNNER_TEMP/pull_request.py"
+        if git cat-file -e HEAD^1:tests/pull_request.py 2> /dev/null; then
+          git show HEAD^1:tests/pull_request.py > "$RUNNER_TEMP/pull_request.py"
+        else
+          cp tests/pull_request.py "$RUNNER_TEMP/pull_request.py"
+        fi
         python "$RUNNER_TEMP/pull_request.py" HEAD^1 "$RUNNER_TEMP/text.md"
