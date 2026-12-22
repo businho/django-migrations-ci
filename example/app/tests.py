@@ -1,6 +1,9 @@
 from django.test import TestCase
 
+from app.models import Example
 
-class TestNoop(TestCase):
-    def test_noop(self):
-        self.assertEqual(1, 1)
+
+class TestExample(TestCase):
+    def test_table_of_the_migrations(self):
+        # It fails in a database without the tables of the migrations.
+        self.assertEqual(Example.objects.count(), 0)

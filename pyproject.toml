@@ -38,7 +38,9 @@ dev = [
     "psycopg2>=2.9.13",
     "pytest>=9.0",
     "pytest-cov>=7.1.0",
+    "pytest-django>=4.14.0",
     "pytest-mock>=3.17.0",
+    "pytest-xdist>=3.9.0",
     "ruff",
 ]
 
@@ -55,12 +57,16 @@ version = "0.0.0"
 enable = true
 
 [tool.pytest.ini_options]
-addopts = "--capture=no --cov=django_migrations_ci --cov-report term --cov-report xml"
+# pytest-django is here for the projects that tests/test_pytest_plugin.py makes.
+# The tests of this repository set up Django themselves: -p no:django.
+addopts = "--capture=no --cov=django_migrations_ci --cov-report term --cov-report xml -p no:django"
 
 [tool.coverage.run]
 branch = true
 concurrency = ["multiprocessing"]
 parallel = true
+# The plugin runs in the processes that tests/test_pytest_plugin.py starts.
+patch = ["subprocess"]
 
 [tool.coverage.report]
 precision = 2
