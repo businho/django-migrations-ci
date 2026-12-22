@@ -16,7 +16,6 @@ from unittest.mock import sentinel
 import django as djangoframework
 import pytest
 from django.db import connections
-from pytest_django import plugin as pytest_django_plugin
 
 from django_migrations_ci import django, pytest_plugin
 from tests.conftest import drop_all_test_databases
@@ -435,9 +434,13 @@ def test_pytest_configure(config, call_comand_mock):
 
 
 def test_pytest_configure_unblocks_the_database_of_pytest_django(
-    config, call_comand_mock
+    config, call_comand_mock, mocker
 ):
-    blocker = config.stash[pytest_django_plugin.blocking_manager_key]
+    pytest_django_plugin = pytest.importorskip("pytest_django.plugin")
+    blocker = mocker.MagicMock()
+    # Not a mock, which has a value for any key.
+    config.stash = pytest.Stash()
+    config.stash[pytest_django_plugin.blocking_manager_key] = blocker
 
     def during_the_command(*args, **kwargs):
         # pytest-django blocks the database outside of a test: the command
@@ -455,6 +458,7 @@ def test_pytest_configure_with_pytest_django_before_4_7(
     config, call_comand_mock, mocker, monkeypatch
 ):
     # It kept what blocks the database in its module, not in the config.
+    pytest_django_plugin = pytest.importorskip("pytest_django.plugin")
     blocker = mocker.MagicMock()
     monkeypatch.delattr(pytest_django_plugin, "blocking_manager_key")
     monkeypatch.setattr(
