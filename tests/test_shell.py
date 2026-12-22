@@ -1,4 +1,5 @@
 import logging
+import os
 import sys
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -15,9 +16,11 @@ def _python(code):
     return [sys.executable, "-c", code]
 
 
-def test_shell_ok():
-    stdout = shell.exec(["ls"])
-    assert b"\nREADME.md\n" in stdout
+def test_shell_ok(tmp_path):
+    (tmp_path / "a file").touch()
+    # The directory is a Path: arguments don't have to be strings.
+    stdout = shell.exec(["ls", tmp_path])
+    assert stdout == b"a file\n"
 
 
 def test_shell_not_found():
@@ -31,9 +34,24 @@ def test_shell_error():
         shell.exec(_python(code))
 
 
+def test_shell_error_with_bytes_that_are_not_text():
+    code = "import sys; sys.stderr.buffer.write(b'caf\\xe9'); sys.exit(2)"
+    with pytest.raises(shell.MigrateCIShellException) as error:
+        shell.exec(_python(code))
+    # The Unicode replacement character, where the byte is.
+    assert str(error.value) == "caf\ufffd"
+
+
 def test_shell_error_without_stderr():
-    with pytest.raises(shell.MigrateCIShellException, match=r"exited with status 3"):
+    with pytest.raises(shell.MigrateCIShellException) as error:
         shell.exec(_python("import sys; sys.exit(3)"))
+    assert str(error.value) == f"{sys.executable} exited with status 3"
+
+
+def test_shell_logs_the_command(caplog):
+    with caplog.at_level(logging.INFO, logger="django_migrations_ci.shell"):
+        shell.exec(["echo", "a b"])
+    assert caplog.messages == ["Running shell command echo 'a b'"]
 
 
 def test_shell_warning_is_not_an_error(caplog):
@@ -59,8 +77,18 @@ def test_shell_stdin(tmp_path):
     assert stdout == b"from a file\n"
 
 
-def test_shell_reads_nothing_without_stdin():
-    stdout = shell.exec(_python("import sys; print(repr(sys.stdin.read()))"))
+def test_shell_reads_nothing_without_stdin(tmp_path):
+    # Not even what this process has to read, which is in this file.
+    not_for_the_command = tmp_path / "stdin"
+    not_for_the_command.write_text("not for the command")
+    stdin_of_this_process = os.dup(0)
+    try:
+        with not_for_the_command.open() as f:
+            os.dup2(f.fileno(), 0)
+            stdout = shell.exec(_python("import sys; print(repr(sys.stdin.read()))"))
+    finally:
+        os.dup2(stdin_of_this_process, 0)
+        os.close(stdin_of_this_process)
     assert stdout == b"''\n"
 
 

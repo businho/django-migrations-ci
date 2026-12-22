@@ -40,9 +40,12 @@ def pytest_configure(config):
     if config.option.help or not config.option.migrateci:
         return
 
-    # The options of pytest-django, which may not be there.
-    create_db = getattr(config.option, "create_db", False)
-    reuse_db = getattr(config.option, "reuse_db", False)
+    # What the user asked with the options of pytest-django, which may not be
+    # there: keep the database of the run before, or a new one.
+    has_pytest_django = hasattr(config.option, "reuse_db")
+    keep_db = (
+        has_pytest_django and config.option.reuse_db and not config.option.create_db
+    )
 
     # migrateci makes the databases, so pytest-django must keep them. With
     # another value in any of these two, it drops the database migrateci made
@@ -71,8 +74,7 @@ def pytest_configure(config):
     if parallel:
         command_kwargs["parallel"] = parallel
 
-    # What the user asked: keep the database of the run before, or a new one.
-    if reuse_db and not create_db:
+    if keep_db:
         command_kwargs["reuse_db"] = True
 
     if config.option.migrateci_location:

@@ -10,6 +10,7 @@ import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import sentinel
 
 import django as djangoframework
@@ -345,6 +346,52 @@ def test_without_pytest_django_it_makes_the_database(project, installed):
     assert is_the_cache_of_one_database(project.cache_files())
 
 
+# The tests from here run in this process: the ones above run the plugin in
+# another process, where a tool that measures this one doesn't see it.
+
+# pytest-django, when loaded, blocks the database of this process too.
+IN_THIS_PROCESS = ["-p", "no:django"]
+
+
+def test_options(pytester):
+    config = pytester.parseconfig(
+        *IN_THIS_PROCESS,
+        "--migrateci",
+        "--migrateci-location=there",
+        "--migrateci-storage=a.Storage",
+        "--migrateci-depth=2",
+        "--migrateci-verbose=3",
+    )
+    assert config.option.migrateci is True
+    assert config.option.migrateci_location == "there"
+    assert config.option.migrateci_storage == "a.Storage"
+    assert config.option.migrateci_depth == 2
+    assert config.option.migrateci_verbose == 3
+
+
+def test_options_not_given(pytester):
+    config = pytester.parseconfig(*IN_THIS_PROCESS)
+    assert config.option.migrateci is False
+    assert config.option.migrateci_location is None
+    assert config.option.migrateci_storage is None
+    assert config.option.migrateci_depth is None
+    assert config.option.migrateci_verbose is None
+
+
+def test_options_are_in_the_help(pytester):
+    result = pytester.runpytest_inprocess(*IN_THIS_PROCESS, "--help")
+    result.stdout.fnmatch_lines(
+        [
+            "migrateci:",
+            "*--migrateci * run migrateci before tests",
+            "*--migrateci-location=MIGRATECI_LOCATION",
+            "*--migrateci-storage=MIGRATECI_STORAGE",
+            "*--migrateci-depth=MIGRATECI_DEPTH",
+            "*--migrateci-verbose=MIGRATECI_VERBOSE",
+        ]
+    )
+
+
 # The tests from here call the plugin with a config made here, to check each
 # option it gives to the command. They don't run pytest.
 
@@ -353,7 +400,8 @@ def test_without_pytest_django_it_makes_the_database(project, installed):
 def config(mocker):
     # MagicMock, because the plugin reads config.stash[key] of pytest-django.
     return mocker.MagicMock(
-        option=mocker.Mock(
+        # Not a mock: it would have every option, also one that doesn't exist.
+        option=SimpleNamespace(
             help=None,
             migrateci=True,
             migrateci_depth=None,
@@ -402,6 +450,44 @@ def test_pytest_configure_all_options(config, call_comand_mock):
         verbosity=3,
         reuse_db=True,
     )
+
+
+@pytest.mark.parametrize(
+    "pytest_verbose,migrateci_verbose,verbosity",
+    [
+        # pytest -q is -1, and the command has nothing quieter than 0.
+        (-1, None, 0),
+        (0, None, 0),
+        (2, None, 2),
+        (2, 0, 0),
+        (-1, 3, 3),
+    ],
+)
+def test_pytest_configure_verbosity(
+    config, call_comand_mock, pytest_verbose, migrateci_verbose, verbosity
+):
+    config.option.verbose = pytest_verbose
+    config.option.migrateci_verbose = migrateci_verbose
+    pytest_plugin.pytest_configure(config)
+    call_comand_mock.assert_called_with(
+        "migrateci", pytest=True, verbosity=verbosity, reuse_db=True
+    )
+
+
+def test_pytest_configure_without_pytest_django_and_xdist(config, call_comand_mock):
+    # No reuse_db and create_db, of pytest-django, and no numprocesses, of xdist.
+    config.option = SimpleNamespace(
+        help=None,
+        migrateci=True,
+        migrateci_depth=None,
+        migrateci_location=None,
+        migrateci_storage=None,
+        migrateci_verbose=None,
+        verbose=1,
+    )
+    pytest_plugin.pytest_configure(config)
+    # A new database: nobody asked to keep the one of the run before.
+    call_comand_mock.assert_called_with("migrateci", pytest=True, verbosity=1)
 
 
 @pytest.mark.parametrize(

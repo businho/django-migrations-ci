@@ -30,7 +30,8 @@ def exec(args, env=None, *, stdin=None):
             stdin=subprocess.DEVNULL if stdin is None else stdin,
             capture_output=True,
             env=subprocess_env,
-            check=False,
+            # What it does without this argument, which a linter wants here.
+            check=False,  # pragma: no mutate
         )
     except FileNotFoundError as e:
         msg = f"{args[0]}: command not found"
