@@ -14,7 +14,7 @@
 <!-- What `python tests/pull_request.py` lists, each name between backticks, and why:
      each existing test, fixture or helper that changed or is gone,
      each file of the checks: the workflows, tox.ini, the settings in pyproject.toml, AGENTS.md,
-     each file with a new line that coverage or mutmut leaves out.
+     each file with a new line that coverage, mutmut, ruff or mypy leaves out.
      "None" when it lists nothing. -->
 
 ## Review

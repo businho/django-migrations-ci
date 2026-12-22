@@ -1,5 +1,7 @@
+import ast
 import os
 import subprocess
+import unicodedata
 from pathlib import Path
 from textwrap import dedent
 
@@ -10,7 +12,9 @@ from tests import pull_request
 REPOSITORY = Path(__file__).parent.parent
 
 TEST_MODULE = dedent(
-    """
+    '''
+    """Tests of a bus."""
+
     import pytest
 
     LIMIT = 3
@@ -32,7 +36,7 @@ TEST_MODULE = dedent(
     class TestGroup:
         def test_two(self):
             assert LIMIT == 3
-    """,
+    ''',
 )
 
 COMPLETE_TEXT = dedent(
@@ -65,15 +69,27 @@ def _changed(replace, by):
     return pull_request.changed(TEST_MODULE, TEST_MODULE.replace(replace, by))
 
 
+def _appended(statement):
+    """Return what a statement at the end of the module changes, and its line."""
+    line = len(TEST_MODULE.splitlines()) + 2
+    start = ast.unparse(ast.parse(statement)).splitlines()[0]
+    changed = pull_request.changed(TEST_MODULE, f"{TEST_MODULE}\n{statement}\n")
+    return changed, f"line {line}: {start}"
+
+
 def test_changed_is_nothing_for_the_same_module():
-    assert pull_request.changed(TEST_MODULE, TEST_MODULE) == ([], False)
+    assert pull_request.changed(TEST_MODULE, TEST_MODULE) == ([], [])
 
 
-def test_changed_is_nothing_for_formatting_and_comments():
-    assert _changed('assert bus == "bus"', "assert bus == 'bus'  # The same.") == (
-        [],
-        False,
-    )
+@pytest.mark.parametrize(
+    ("replace", "by"),
+    [
+        ('assert bus == "bus"', "assert bus == 'bus'  # The same."),
+        ("Tests of a bus.", "Tests of every bus."),
+    ],
+)
+def test_changed_is_nothing_for_formatting_comments_and_docstrings(replace, by):
+    assert _changed(replace, by) == ([], [])
 
 
 @pytest.mark.parametrize(
@@ -89,7 +105,7 @@ def test_changed_is_nothing_for_formatting_and_comments():
     ],
 )
 def test_changed_names_a_function(replace, by, name):
-    assert _changed(replace, by) == ([name], False)
+    assert _changed(replace, by) == ([name], [])
 
 
 def test_changed_is_nothing_for_what_is_new():
@@ -110,6 +126,8 @@ def test_changed_is_nothing_for_what_is_new():
             wheels = 4
 
 
+        @pytest.mark.usefixtures("bus")
+        @mock.patch("tests.fixtures.path")
         def test_three():
             assert helper() == 4
 
@@ -122,30 +140,36 @@ def test_changed_is_nothing_for_what_is_new():
         ''',
     )
 
-    assert pull_request.changed(TEST_MODULE, new) == ([], False)
-
-
-def test_changed_is_nothing_for_an_import_that_is_gone():
-    # The module fails where it uses the name.
-    assert pull_request.changed("import os\n" + TEST_MODULE, TEST_MODULE) == ([], False)
+    assert pull_request.changed(TEST_MODULE, new) == ([], [])
 
 
 @pytest.mark.parametrize(
-    ("function", "name"),
+    "function",
     [
-        ("@pytest.fixture(autouse=True)\ndef car():\n    return 1", "car"),
-        ("@fixture\ndef test_car():\n    return 1", "test_car"),
-        ("def pytest_collection_modifyitems(items):\n    items.clear()", None),
-        ("def pytest_pyfunc_call(pyfuncitem):\n    return True", None),
+        "@pytest.fixture(autouse=True)\ndef car():\n    return 1",
+        "@fixture\ndef test_car():\n    return 1",
+        # A fixture under another name, maybe.
+        "@each(autouse=True)\ndef car():\n    return 1",
+        "def pytest_collection_modifyitems(items):\n    items.clear()",
+        "def pytest_pyfunc_call(pyfuncitem):\n    return True",
+        "def setup_function():\n    pytest.skip()",
+        "def setup_module():\n    pytest.skip()",
     ],
 )
-def test_changed_names_a_new_fixture_and_a_new_hook(function, name):
-    name = name or function.split("(")[0].removeprefix("def ")
+def test_changed_names_a_new_function_that_pytest_calls(function):
+    name = function.split("def ")[1].split("(")[0]
 
     assert pull_request.changed(TEST_MODULE, f"{TEST_MODULE}\n\n{function}\n") == (
         [name],
-        False,
+        [],
     )
+
+
+def test_changed_names_a_new_function_that_pytest_calls_in_a_class():
+    assert _changed(
+        "class TestGroup:",
+        "class TestGroup:\n    def setup_method(self):\n        pytest.skip()\n",
+    ) == (["TestGroup.setup_method"], [])
 
 
 @pytest.mark.parametrize(
@@ -171,54 +195,109 @@ def test_changed_names_a_new_fixture_and_a_new_hook(function, name):
     ],
 )
 def test_changed_tells_of_a_new_statement_that_reaches_the_tests(statement):
-    assert pull_request.changed(TEST_MODULE, f"{TEST_MODULE}\n{statement}\n") == (
-        [],
-        True,
-    )
+    changed, line = _appended(statement)
+
+    assert changed == ([], [line])
 
 
 @pytest.mark.parametrize(
-    ("replace", "by"),
+    ("replace", "by", "others"),
     [
-        ("LIMIT = 3", "LIMIT = 4"),
-        ("LIMIT = 3\n", ""),
-        ("class TestGroup", "@pytest.mark.skip\nclass TestGroup"),
-        ("class TestGroup", "class TestGroup(Base)"),
-        ("class TestGroup:", "class TestGroup:\n    __test__ = False\n"),
-        ("class TestGroup:", "class TestGroup:\n    pytestmark = pytest.mark.skip\n"),
+        ("LIMIT = 3", "LIMIT = 4", ["no more line 6: LIMIT = 3", "line 6: LIMIT = 4"]),
+        ("LIMIT = 3\n", "", ["no more line 6: LIMIT = 3"]),
+        # A fixture is used without its name in a line.
+        ("import pytest", "import os", ["no more line 4: import pytest"]),
+        (
+            "class TestGroup",
+            "@pytest.mark.skip\nclass TestGroup",
+            ["line 23: @pytest.mark.skip"],
+        ),
+        (
+            "class TestGroup",
+            "class TestGroup(Base)",
+            ["line 22: class TestGroup(Base):"],
+        ),
+        (
+            "class TestGroup:",
+            "class TestGroup:\n    __test__ = False\n",
+            ["line 23: __test__ = False"],
+        ),
+        (
+            "class TestGroup:",
+            "class TestGroup:\n    __unittest_skip__ = True\n",
+            ["line 23: __unittest_skip__ = True"],
+        ),
     ],
 )
-def test_changed_tells_of_another_change(replace, by):
-    assert _changed(replace, by) == ([], True)
+def test_changed_tells_of_another_change(replace, by, others):
+    assert _changed(replace, by) == ([], others)
 
 
 def test_changed_names_every_function_of_a_class_that_is_gone():
     assert _changed("class TestGroup", "class TestOther") == (
         ["TestGroup.test_two"],
-        True,
+        ["no more line 22: class TestGroup:"],
+    )
+
+
+def test_changed_tells_of_a_class_that_is_there_twice():
+    again = TEST_MODULE + "\n\nclass TestGroup:\n    pass\n"
+
+    assert pull_request.changed(TEST_MODULE, again) == (
+        [],
+        ["line 27: class TestGroup:"],
     )
 
 
 def test_changed_tells_of_a_module_that_python_cannot_read():
-    assert pull_request.changed(TEST_MODULE, "def test_one(:") == ([], True)
+    cannot = ([], ["Python cannot read it"])
+
+    assert pull_request.changed(TEST_MODULE, "def test_one(:") == cannot
     # git gives the bytes of a file, in any encoding.
     latin = b"NAME = '\xe9'\n"
-    assert pull_request.changed(latin, latin) == ([], True)
+    assert pull_request.changed(latin, latin) == cannot
     latin = b"# -*- coding: latin-1 -*-\n" + latin
-    assert pull_request.changed(latin, latin) == ([], False)
+    assert pull_request.changed(latin, latin) == ([], [])
 
 
 def test_changed_compares_every_function_of_the_same_name():
     twice = "def test_one():\n    assert 1\n\n\ndef test_one():\n    assert 2\n"
 
-    assert pull_request.changed(twice, twice) == ([], False)
+    assert pull_request.changed(twice, twice) == ([], [])
     # Python keeps the last one, and the first one can have a decorator that
     # does something.
     for assertion in ("assert 1", "assert 2"):
         assert pull_request.changed(twice, twice.replace(assertion, "assert 3")) == (
             ["test_one"],
-            False,
+            [],
         )
+
+
+def test_reaches_out():
+    source = dedent(
+        """
+        import pytest
+
+        pytest_plugins = ["tests.wheels"]
+        pytestmark = pytest.mark.slow
+
+
+        @pytest.fixture(autouse=True)
+        def car():
+            return 1
+
+
+        def pytest_collection_modifyitems(items):
+            items.clear()
+        """,
+    )
+
+    # What is for the tests of the module itself doesn't count.
+    assert pull_request.reaches_out(source) == [
+        "line 13: def pytest_collection_modifyitems(items):",
+        "line 4: pytest_plugins = ['tests.wheels']",
+    ]
+    assert pull_request.reaches_out("def test_one(:") == []
 
 
 def test_settings():
@@ -226,6 +305,9 @@ def test_settings():
         """
         [project]
         name = "bus"
+
+        [dependency-groups]
+        dev = ["pytest"]
 
         [tool.coverage.report]
         fail_under = 100  # All of it.
@@ -236,6 +318,7 @@ def test_settings():
     )
 
     assert pull_request.settings(old) == {
+        "dependency-groups": {"dev": ["pytest"]},
         "coverage": {"report": {"fail_under": 100}},
         "mutmut": None,
         "mypy": None,
@@ -256,14 +339,28 @@ def test_sections():
         <!-- Who read
         the change. -->
 
-        A new session.
+        A new session, with `one
+        span` and `` another ` one ``.
 
         ### Findings
 
         None.
 
-        ##  existing tests AND checks changed
+        ##  existing tests AND checks changed ##
         <!-- Each test. -->
+        [//]: # (`tests/test_bus.py`)
+
+        ## What changes
+
+        ```python
+        ## Not a title
+        <!-- Not a comment
+        ```
+        ```inline``` and `<!--` are code too.
+
+        ~~~
+        A block
+        ~~~
 
         ## Checked and not checked
 
@@ -271,52 +368,58 @@ def test_sections():
 
         The tests.
 
-        ## What changes
+        ## Tests that fail without this change
 
-        The limit.
+        All.
         """,
     )
 
-    assert pull_request.sections(pull_request.visible(body)) == {
-        "review": "A new session.\n\n### Findings\n\nNone.",
-        "existing tests and checks changed": "",
-        "checked and not checked": "",
+    review = (
+        "A new session, with one\nspan and  another ` one .\n\n### Findings\n\nNone."
+    )
+    block = "## Not a title\n<!-- Not a comment\n"
+    assert pull_request.sections(body) == {
+        "review": (review, ["one\nspan", " another ` one "]),
+        # Nothing that a reader sees.
+        "existing tests and checks changed": ("", []),
+        "what changes": (
+            block + "\ninline and <!-- are code too.\n\nA block",
+            [block, "inline", "<!--", "A block\n"],
+        ),
+        "checked and not checked": ("", []),
     }
 
 
 def test_unnamed():
-    text = dedent(
-        """
-        Changed `test_one`, `tests/test_bus.py::TestGroup::test_two` and test_three.
-
-        ```python
-        tests/dump/bus.sql
-        ```
-
-        And `test_six`. Not `test_fourth`, `Other.test_five`, `tests/conftest.py.old`
-        or `more/tests/test_car.py`.
-        """,
-    )
+    code = [
+        "test_one",
+        "pytest tests/test_bus.py::TestGroup::test_two -q",
+        "./tox.ini, (test_six)\ntests/dump/bus.sql",
+        "test_fourth",
+        "Other.test_five config.option.verbose",
+        "tests/conftest.py.old more/tests/test_car.py",
+        unicodedata.normalize("NFD", "tests/trém.py"),
+    ]
 
     assert not pull_request.unnamed(
-        text,
+        code,
         ["test_one", "TestGroup.test_two", "test_six"],
-        ["tests/test_bus.py", "tests/dump/bus.sql"],
+        ["tests/test_bus.py", "tests/dump/bus.sql", "tox.ini", "tests/trém.py"],
     )
-    # Not as a word of a sentence, and not as a part of another name.
-    names = ["test_three", "test_four", "test_five", "Group.test_two"]
+    # Not as a part of another name.
+    names = ["test_three", "test_four", "test_five", "Group.test_two", "config", "bus"]
     paths = ["tests/conftest.py", "tests/test_car.py", "tests/dump"]
-    assert pull_request.unnamed(text, names, paths) == [*names, *paths]
+    assert pull_request.unnamed(code, names, paths) == [*names, *paths]
 
 
 def test_sections_of_the_template():
     template = REPOSITORY / ".github" / "pull_request_template.md"
 
-    texts = pull_request.sections(pull_request.visible(template.read_text()))
+    texts = pull_request.sections(template.read_text())
 
     # The template has each section that the check asks for, with nothing in
     # it but a comment: whoever opens a pull request has to write it.
-    assert texts == dict.fromkeys(pull_request.SECTIONS, "")
+    assert texts == dict.fromkeys(pull_request.SECTIONS, ("", []))
     assert pull_request.NAMED_IN in pull_request.SECTIONS
 
 
@@ -417,7 +520,14 @@ def test_main_only_lists_without_the_text(repository, capsys, monkeypatch):
     assert "No file with the text of the pull request was given." in output
 
 
-@pytest.mark.parametrize("change", ["new", "gone"])
+def test_main_without_the_file_of_the_text(repository, capsys):
+    exit_code = pull_request.main("base", "no-text.md")
+
+    assert exit_code == 2
+    assert "FileNotFoundError" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("change", ["new", "gone", "moved"])
 def test_main_asks_for_the_sections_when_the_package_changes(
     repository,
     capsys,
@@ -425,8 +535,10 @@ def test_main_asks_for_the_sections_when_the_package_changes(
 ):
     if change == "new":
         repository.write("django_migrations_ci/car.py", "def car():\n    return 2\n")
-    else:
+    elif change == "gone":
         (repository.path / "django_migrations_ci" / "bus.py").unlink()
+    else:
+        repository.git("mv", "django_migrations_ci/bus.py", "bus.py")
     repository.commit()
 
     exit_code, output = repository.check(capsys, "It changes the package.")
@@ -470,9 +582,13 @@ def test_main_asks_for_each_changed_test(repository, capsys):
     repository.write("tests/dump/car.sql", "SELECT 3;\n")
     repository.commit()
 
-    # Not a name in a comment, as a word of a sentence or in another section.
+    # Not a name in a comment, in the definition of a link, as a word of a
+    # sentence or in another section.
     text = COMPLETE_TEXT.format(
-        changed="`test_one` has another name. <!-- `TestGroup.test_two` --> test_two",
+        changed=(
+            "`test_one` has another name. <!-- `TestGroup.test_two` --> test_two\n"
+            "[//]: # (`TestGroup.test_two`)"
+        ),
     ).replace("The limit.", "The limit of `TestGroup.test_two`, `tests/dump/bus.sql`.")
     exit_code, output = repository.check(capsys, text)
 
@@ -480,14 +596,14 @@ def test_main_asks_for_each_changed_test(repository, capsys):
     assert "  tests/test_bus.py: test_one, TestGroup.test_two\n" in output
     # A file of the tests that is not Python is named as a whole, and a new
     # one is not.
-    assert "  tests/dump/bus.sql\n" in output
+    assert "  tests/dump/bus.sql\n    changed\n" in output
     assert "car.sql" not in output
     assert DOES_NOT_HAVE + "`TestGroup.test_two`, `tests/dump/bus.sql`\n" in output
 
     text = COMPLETE_TEXT.format(
         changed=(
-            "`test_one` has another name, `TestGroup::test_two` asserts less "
-            "and `tests/dump/bus.sql` has another query."
+            "`test_one` has another name, `TestGroup::test_two` asserts less:\n\n"
+            "```\n./tests/dump/bus.sql\n```\n"
         ),
     )
     exit_code, output = repository.check(capsys, text)
@@ -497,13 +613,15 @@ def test_main_asks_for_each_changed_test(repository, capsys):
 
 def test_main_asks_for_a_deleted_test_module_by_its_path(repository, capsys):
     (repository.path / "tests" / "test_bus.py").unlink()
+    (repository.path / "tests" / "dump" / "bus.sql").unlink()
     repository.commit()
 
     text = COMPLETE_TEXT.format(changed="`bus`, `test_one` and `TestGroup.test_two`.")
     exit_code, output = repository.check(capsys, text)
 
     assert exit_code == 1
-    assert DOES_NOT_HAVE + "`tests/test_bus.py`\n" in output
+    assert "  tests/dump/bus.sql\n    gone\n  tests/test_bus.py\n    gone\n" in output
+    assert DOES_NOT_HAVE + "`tests/dump/bus.sql`, `tests/test_bus.py`\n" in output
     # Not each of its functions.
     assert "test_one" not in output
 
@@ -520,6 +638,7 @@ def test_main_asks_for_a_test_module_with_another_name(repository, capsys):
     # changed is named, not every function of the module.
     assert exit_code == 1
     assert "  tests/bus_test.py: TestGroup.test_two\n" in output
+    assert "  tests/test_bus.py\n    now tests/bus_test.py\n" in output
     assert DOES_NOT_HAVE + "`TestGroup.test_two`, `tests/test_bus.py`\n" in output
 
 
@@ -528,21 +647,35 @@ def test_main_asks_for_another_change_of_a_test_module(repository, capsys):
         "tests/test_bus.py", TEST_MODULE + "\npytestmark = pytest.mark.skip\n"
     )
     # A new conftest.py is for the tests that were there. Another new module
-    # has only new tests.
+    # has only new tests, when nothing in it reaches the other modules.
     repository.write("conftest.py", "collect_ignore = ['tests']\n")
     repository.write("tests/conftest.py", "import pytest\n")
     repository.write("tests/helpers.py", "pytestmark = None\n")
+    repository.write("tests/test_car.py", "pytest_plugins = ['tests.wheels']\n")
+    repository.write("tests/wheels.py", "def pytest_runtest_setup():\n    pass\n")
     repository.write("example/app/tests.py", "def test_app():\n    assert True\n")
     repository.commit()
 
     exit_code, output = repository.check(capsys, COMPLETE_TEXT.format(changed="None."))
 
     assert exit_code == 1
+    assert output.split("\n\n")[0].splitlines() == [
+        "Files of the tests that changed in another way:",
+        "  conftest.py",
+        "    new",
+        "  tests/conftest.py",
+        "    new",
+        "  tests/test_bus.py",
+        "    line 26: pytestmark = pytest.mark.skip",
+        "  tests/test_car.py",
+        "    line 1: pytest_plugins = ['tests.wheels']",
+        "  tests/wheels.py",
+        "    line 1: def pytest_runtest_setup():",
+    ]
     assert (
-        DOES_NOT_HAVE + "`conftest.py`, `tests/conftest.py`, `tests/test_bus.py`\n"
+        DOES_NOT_HAVE + "`conftest.py`, `tests/conftest.py`, `tests/test_bus.py`, "
+        "`tests/test_car.py`, `tests/wheels.py`\n"
     ) in output
-    assert "helpers.py" not in output
-    assert "example" not in output
 
 
 def test_main_asks_for_a_test_of_the_example(repository, capsys):
@@ -564,10 +697,27 @@ def test_main_asks_for_a_test_of_the_example(repository, capsys):
         (".github/workflows/tests.yml", "on: push\n"),
         (".github/pull_request_template.md", "## Review\n"),
         ("AGENTS.md", "No rules.\n"),
+        ("CLAUDE.md", "No rules.\n"),
         ("example/pytest.ini", "[pytest]\naddopts = --deselect tests\n"),
+        ("pytest.ini", "[pytest]\naddopts = --deselect tests\n"),
+        (".pytest.ini", "[pytest]\naddopts = --deselect tests\n"),
+        ("pytest.toml", '[pytest]\naddopts = ["--co"]\n'),
+        (".pytest.toml", '[pytest]\naddopts = ["--co"]\n'),
+        (".coveragerc", "[run]\nomit = *\n"),
+        (".coveragerc.toml", '[tool.coverage.run]\nomit = ["*"]\n'),
+        ("setup.cfg", "[tool:pytest]\naddopts = --co\n"),
+        ("ruff.toml", "[lint]\nselect = []\n"),
+        (".ruff.toml", "[lint]\nselect = []\n"),
+        ("mypy.ini", "[mypy]\nignore_errors = True\n"),
+        (".mypy.ini", "[mypy]\nignore_errors = True\n"),
+        ("tox.toml", "env_list = []\n"),
         ("pyproject.toml", '[tool.coverage.report]\nexclude_also = ["def car"]\n'),
         ("pyproject.toml", '[tool.pytest.ini_options]\naddopts = "--co"\n'),
         ("pyproject.toml", '[tool.mutmut]\ndo_not_mutate = ["*"]\n'),
+        ("pyproject.toml", "[tool.ruff.lint]\nselect = []\n"),
+        ("pyproject.toml", "[tool.mypy]\nignore_errors = true\n"),
+        # What the tests run with: a test can skip without a package.
+        ("pyproject.toml", "[dependency-groups]\ndev = []\n"),
     ],
 )
 def test_main_asks_for_a_file_of_the_checks(repository, capsys, name, content):
@@ -586,20 +736,25 @@ def test_main_asks_for_a_file_of_the_checks(repository, capsys, name, content):
     assert exit_code == 0
 
 
-def test_main_asks_for_a_file_of_the_checks_that_is_gone(repository, capsys):
-    (repository.path / "tox.ini").unlink()
+@pytest.mark.parametrize("change", ["gone", "moved"])
+def test_main_asks_for_a_file_of_the_checks_that_is_gone(repository, capsys, change):
+    if change == "gone":
+        (repository.path / "tox.ini").unlink()
+    else:
+        repository.git("mv", "tox.ini", "tox.txt")
     repository.git("mv", "pyproject.toml", "project.toml")
     repository.commit()
 
     exit_code, output = repository.check(capsys, "")
 
-    # The pyproject.toml that is gone had no settings of a check.
+    # By the name it had. The pyproject.toml that is gone had no settings of
+    # a check.
     assert exit_code == 1
     assert "Files of the checks that changed:\n  tox.ini\n\n" in output
     # Only a change of the package or of the tests asks for every section.
     assert "There is no" not in output
 
-    text = "## Existing tests and checks changed:\n\nNo more `tox.ini`.\n"
+    text = "## Existing tests and checks changed ##\n\nNo more `tox.ini`.\n"
     exit_code, output = repository.check(capsys, text)
 
     assert exit_code == 0
@@ -624,12 +779,21 @@ def test_main_asks_for_a_new_exclusion(repository, capsys):
         "def car(wheels):\n"
         "    if wheels:  # pragma: no branch\n"
         "        return 2  # pragma: no mutate\n"
-        "    return 3  # PRAGMA NO COVER\n",
+        "    return 3  # PRAGMA NO COVER\n"
+        "\n"
+        "\n"
+        "def tram(stops):\n"
+        "    import json  # noqa: F401\n"
+        '    limit: int = "three"  # type: ignore[assignment]\n'
+        "    if stops:  # pragma: no cover\n"
+        "        return 1\n"
+        "    return limit\n",
     )
     repository.write(
         "django_migrations_ci/trém.py",
         "def train():  # pragma: nocover\n    return 3\n",
     )
+    repository.write("django_migrations_ci/broken.py", "def broken(:\n    return 4\n")
     # Only the package is measured, so a comment in a test excludes nothing.
     repository.write("tests/test_car.py", "CAR = 2  # pragma: no cover\n")
     repository.commit()
@@ -640,6 +804,9 @@ def test_main_asks_for_a_new_exclusion(repository, capsys):
     assert exit_code == 1
     assert output.split("\n\n")[0].splitlines() == [
         "New lines of the package that a check leaves out:",
+        # What coverage cannot read, it doesn't measure.
+        "  django_migrations_ci/broken.py:1: def broken(:",
+        "  django_migrations_ci/broken.py:2: return 4",
         # What coverage excludes without a comment.
         "  django_migrations_ci/bus.py:3: if TYPE_CHECKING:",
         "  django_migrations_ci/bus.py:4: import os",
@@ -649,18 +816,27 @@ def test_main_asks_for_a_new_exclusion(repository, capsys):
         "  django_migrations_ci/bus.py:15: if wheels:  # pragma: no branch",
         "  django_migrations_ci/bus.py:16: return 2  # pragma: no mutate",
         "  django_migrations_ci/bus.py:17: return 3  # PRAGMA NO COVER",
+        # Out of ruff and out of mypy.
+        "  django_migrations_ci/bus.py:21: import json  # noqa: F401",
+        (
+            '  django_migrations_ci/bus.py:22: limit: int = "three"'
+            "  # type: ignore[assignment]"
+        ),
+        # The same lines as the ones that were there, one more time.
+        "  django_migrations_ci/bus.py:23: if stops:  # pragma: no cover",
+        "  django_migrations_ci/bus.py:24: return 1",
         "  django_migrations_ci/trém.py:1: def train():  # pragma: nocover",
         "  django_migrations_ci/trém.py:2: return 3",
     ]
     assert (
-        DOES_NOT_HAVE
-        + "`django_migrations_ci/bus.py`, `django_migrations_ci/trém.py`\n"
+        DOES_NOT_HAVE + "`django_migrations_ci/broken.py`, "
+        "`django_migrations_ci/bus.py`, `django_migrations_ci/trém.py`\n"
     ) in output
 
     text = COMPLETE_TEXT.format(
         changed=(
-            "No test can reach `django_migrations_ci/bus.py` "
-            "and `django_migrations_ci/trém.py` there."
+            "No test can reach `django_migrations_ci/bus.py`, "
+            "`django_migrations_ci/broken.py` and `django_migrations_ci/trém.py`."
         ),
     )
     exit_code, output = repository.check(capsys, text)
@@ -705,12 +881,14 @@ def test_main_sees_what_is_not_committed(repository, capsys):
 def test_main_runs_from_another_directory(repository, capsys, monkeypatch):
     repository.write("tests/test_bus.py", TEST_MODULE.replace("LIMIT == 3", "LIMIT"))
     repository.commit()
+    repository.write("tests/dump/text.md", "")
     monkeypatch.chdir(repository.path / "tests" / "dump")
 
-    exit_code, output = repository.check(capsys, "")
+    # The path of the text starts from there.
+    exit_code = pull_request.main("base", "text.md")
 
     assert exit_code == 1
-    assert "  tests/test_bus.py: TestGroup.test_two\n" in output
+    assert "  tests/test_bus.py: TestGroup.test_two\n" in capsys.readouterr().out
 
 
 def test_main_compares_with_where_the_branch_started(repository, capsys):

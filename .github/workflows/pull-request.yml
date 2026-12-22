@@ -36,7 +36,9 @@ jobs:
       run: |
         printf '%s' "$PULL_REQUEST_BODY" > "$RUNNER_TEMP/text.md"
         # With the script of the base branch when it has one, so that a pull
-        # request is not judged by its own copy of the rules.
+        # request is not judged by its own copy of the script. This file is
+        # the one of the pull request, though: a pull request that changes
+        # how the script is called, or what it needs, fails here.
         if git cat-file -e HEAD^1:tests/pull_request.py 2> /dev/null; then
           git show HEAD^1:tests/pull_request.py > "$RUNNER_TEMP/pull_request.py"
         else

@@ -14,14 +14,16 @@ the package or the tests, whoever writes it.
 * The pull request names each of these tests, with the line of its failure on `main`.
 
 To see it again at the end, run the test with the package as it was where the branch
-started. Commit your work first: until the last command, the work tree and the index have
-that package, so run the last command also when the test fails as it should.
+started. Commit your work first: these commands replace the package in the work tree and in
+the index, and what is not committed there is lost. Run the second `git restore` also when
+the test fails as it should.
 
 ```bash
+git status --short  # Nothing, or stop here and commit.
 git restore --source="$(git merge-base origin/main HEAD)" --staged --worktree -- django_migrations_ci
 pytest tests/test_shell.py::test_shell_error  # The new test: it has to fail.
 git restore --source=HEAD --staged --worktree -- django_migrations_ci
-git status --short  # Nothing.
+git status --short  # Nothing again.
 ```
 
 ## 2. An existing test changes in the open
@@ -32,23 +34,32 @@ git status --short  # Nothing.
 * When an existing test has to change, the pull request names it and says why. That is for
   a test, a fixture, a helper and a file that the tests read.
 * It is the same for what reaches the tests that were there without changing them: a new
-  fixture or hook of pytest, a `pytestmark`, a `conftest.py`.
-* It is the same for a line taken out of a check, with `# pragma: no cover` or
-  `# pragma: no mutate`: the comment on the line says why, and the pull request names the
-  file. Write the test instead whenever a test can reach the line.
-* It is the same for the checks themselves: the workflows, `tox.ini`, the settings of
-  pytest, coverage, mutmut, ruff and mypy in `pyproject.toml`, the template of a pull
-  request and this file.
+  fixture or hook of pytest, a `setup_function`, a `pytestmark`, a `conftest.py`.
+* It is the same for a line taken out of a check, with `# pragma: no cover`,
+  `# pragma: no mutate`, `# noqa` or `# type: ignore`: the comment on the line says why, and
+  the pull request names the file. Write the test or fix the code instead, whenever that
+  is possible.
+* It is the same for the checks themselves: the workflows, `tox.ini` and any other file of
+  settings, the settings of pytest, coverage, mutmut, ruff and mypy and the `dev` group in
+  `pyproject.toml`, the template of a pull request and this file.
 
 `python tests/pull_request.py` lists what the pull request has to name, also from changes
 that are not committed. Each name goes between backticks in the section "Existing tests and
-checks changed". CI runs the script with the text of the pull request, and fails when a
-name is missing there, or when the package or the tests changed and a section of the
-template is missing or empty.
+checks changed", as the script prints it. CI runs the script with the text of the pull
+request, and fails when a name is missing there, or when the package or the tests changed
+and a section of the template is missing or empty.
 
-The script is a list for who reads the pull request, not a proof. It doesn't see a new
-file that the tests import, for one, and it cannot tell whether the reason you give is a
-good one. The rule is what counts.
+The script is a list for who reads the pull request, not a proof, and the rule is what
+counts. Some of what it doesn't see:
+
+* A new file that the tests import, and a hook in the pytest plugin of the package itself.
+* Code that mutmut skips with no comment on its line: a function with a decorator, a new
+  line in a block that was already skipped, `backends/oracle.py`.
+* Whether the reason you give is a good one.
+
+CI runs the script that `main` has, called as the workflow of the pull request says. A pull
+request that changes how the script is called, or what it needs, fails that check: say so
+in its text, for the maintainer to merge it knowing why.
 
 ## 3. Every line runs in a test, and a test notices when it changes
 

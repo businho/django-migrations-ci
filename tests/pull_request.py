@@ -12,6 +12,9 @@ the work tree is compared with the commit where it left that branch. TEXT is a
 file with the text of the pull request. Without it the script only prints what
 the text has to name. The rules are in AGENTS.md.
 
+It ends with 0 when the text names everything, with 1 when it doesn't, and
+with 2 when it could not look.
+
 It is a list for who reads the pull request, and it doesn't find every way to
 make a test weaker: it is not a reason to leave the tests unread.
 """
@@ -24,6 +27,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from collections import Counter
 from pathlib import Path
 
@@ -37,29 +41,62 @@ else:
 PACKAGE = "django_migrations_ci/"
 # The tests, and the project that the example workflow tests.
 TESTS = ("tests/", "example/")
-# The files that say what the checks do, and these rules.
-CHECKS = (
+# The files that say what a check does, in any directory.
+SETTINGS = {
     ".coveragerc",
+    ".coveragerc.toml",
+    ".mypy.ini",
+    ".pytest.ini",
+    ".pytest.toml",
+    ".ruff.toml",
+    "mypy.ini",
+    "pytest.ini",
+    "pytest.toml",
+    "ruff.toml",
+    "setup.cfg",
+    "tox.ini",
+    "tox.toml",
+}
+# The workflows, and the rules.
+CHECKS = (
     ".github/pull_request_template.md",
     ".github/workflows/*",
     "AGENTS.md",
     "CLAUDE.md",
-    "pytest.ini",
-    "*/pytest.ini",
-    "setup.cfg",
-    "tox.ini",
 )
 PYPROJECT = "pyproject.toml"
-# The tables of its [tool] that say what the checks do.
+# The tables of its [tool] that say what a check does.
 TABLES = ("coverage", "mutmut", "mypy", "pytest", "ruff")
 # Names that pytest reads in a module or in a class.
 MAGIC = {
     "__test__",
+    "__unittest_skip__",
     "collect_ignore",
     "collect_ignore_glob",
     "pytest_plugins",
     "pytestmark",
 }
+# The ones that reach the tests of other modules.
+OUTWARD = {"collect_ignore", "collect_ignore_glob", "pytest_plugins"}
+# Functions that pytest calls around the tests.
+XUNIT = {
+    "setUp",
+    "setUpClass",
+    "setUpModule",
+    "setup_class",
+    "setup_function",
+    "setup_method",
+    "setup_module",
+    "tearDown",
+    "tearDownClass",
+    "tearDownModule",
+    "teardown_class",
+    "teardown_function",
+    "teardown_method",
+    "teardown_module",
+}
+# A comment that takes a line out of ruff or of mypy.
+IGNORED = re.compile(r"#\s*(ruff:\s*)?noqa\b|#\s*type:\s*ignore\b|#\s*mypy:")
 # The sections of .github/pull_request_template.md, in lower case.
 SECTIONS = (
     "what changes",
@@ -70,6 +107,16 @@ SECTIONS = (
 )
 # The one that names what this script finds.
 NAMED_IN = "existing tests and checks changed"
+# What a reader of a text doesn't see as text, whichever starts first: a block
+# of code, a span of code, a comment, the definition of a link.
+PIECE = re.compile(
+    r"^ {0,3}(?P<fence>`{3,}(?=[^`\n]*\n)|~{3,})[^\n]*\n"
+    r"(?P<block>.*?)(?:^ {0,3}(?P=fence)[`~]*[ \t]*$|\Z)"
+    r"|(?P<ticks>`+)(?P<span>(?:(?!\n[ \t]*\n).)+?)(?P=ticks)(?!`)"
+    r"|<!--.*?(?:-->|\Z)"
+    r"|^ {0,3}\[[^\]\n]+\]:[^\n]*$",
+    re.DOTALL | re.MULTILINE,
+)
 
 
 def git(*args):
@@ -84,7 +131,7 @@ def differences(base):
     Each one with a letter for what happened to it, as git gives it, and with
     the path it had in the commit, which is another for a renamed file.
     """
-    fields = git("diff", "--name-status", "-z", "--find-renames", base).decode()
+    fields = os.fsdecode(git("diff", "--name-status", "-z", "--find-renames", base))
     fields = fields.split("\0")
     files = []
     while fields[0]:
@@ -92,7 +139,7 @@ def differences(base):
         old = fields.pop(0)
         new = fields.pop(0) if status in "CR" else old
         files.append((status, new, old))
-    untracked = git("ls-files", "--others", "--exclude-standard", "-z").decode()
+    untracked = os.fsdecode(git("ls-files", "--others", "--exclude-standard", "-z"))
     files += [("A", path, path) for path in untracked.split("\0") if path]
     return files
 
@@ -104,14 +151,15 @@ def is_test_module(path):
 
 
 def is_check(path):
-    return any(fnmatch.fnmatchcase(path, pattern) for pattern in CHECKS)
+    in_checks = any(fnmatch.fnmatchcase(path, pattern) for pattern in CHECKS)
+    return in_checks or Path(path).name in SETTINGS
 
 
 def _scope(body):
     """Return what a module or a class has: functions, classes, imports, the rest."""
     functions = {}
     classes = {}
-    imports = set()
+    imports = {}
     others = []
     for node in body:
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
@@ -122,8 +170,9 @@ def _scope(body):
             source = (getattr(node, "level", None), getattr(node, "module", None))
             for alias in node.names:
                 bound = alias.asname or alias.name.split(".")[0]
-                imports.add((bound, alias.name, *source))
-        else:
+                imports[(bound, alias.name, *source)] = node
+        elif not (isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)):
+            # Not a docstring, or another value that nothing reads.
             others.append(node)
     return functions, classes, imports, others
 
@@ -152,21 +201,38 @@ def _trees(nodes):
     return [ast.dump(node) for node in nodes]
 
 
+def _line(node, *, gone=False):
+    """Return a statement for a person to find: its line and how it starts."""
+    start = ast.unparse(node).splitlines()[0]
+    return f"{'no more ' if gone else ''}line {node.lineno}: {start}"
+
+
+def _decorator(node):
+    """Return the name of what decorates: fixture for `@pytest.fixture(scope=...)`."""
+    if isinstance(node, ast.Call):
+        node = node.func
+    return getattr(node, "attr", getattr(node, "id", ""))
+
+
 def _is_for_pytest(name, nodes):
-    """Tell whether pytest uses a function without a test that asks for it by name.
+    """Tell whether pytest uses a new function without a test that asks for it by name.
 
-    A hook, or a fixture: one can be for every test, or take the place of
-    another with the same name.
+    A hook, a function that it calls around the tests, or a fixture: one can
+    be for every test, or take the place of another with the same name. A
+    function with a decorator that is not a test may be a fixture too, under
+    another name.
     """
-    decorators = [ast.unparse(d) for node in nodes for d in node.decorator_list]
-    return name.startswith("pytest_") or any("fixture" in d for d in decorators)
+    decorators = [_decorator(d) for node in nodes for d in node.decorator_list]
+    if name.startswith("pytest_") or name in XUNIT or "fixture" in decorators:
+        return True
+    return bool(decorators) and not name.startswith("test")
 
 
-def _compare(old_body, new_body, prefix, names):
+def _compare(old_body, new_body, prefix, names, others):
     """Compare two versions of a module or of a class.
 
-    The functions that have to be named go to `names`. Return whether there
-    is another change that can reach the tests that were there.
+    The functions that have to be named go to `names`, and the other
+    statements that can reach the tests that were there go to `others`.
     """
     old_functions, old_classes, old_imports, old_others = _scope(old_body)
     new_functions, new_classes, new_imports, new_others = _scope(new_body)
@@ -180,8 +246,6 @@ def _compare(old_body, new_body, prefix, names):
         # Python has without an import.
         return name in taken or name in MAGIC or hasattr(builtins, name)
 
-    other = False
-
     for name, nodes in old_functions.items():
         if _trees(new_functions.get(name, [])) != _trees(nodes):
             names.append(prefix + name)
@@ -189,62 +253,78 @@ def _compare(old_body, new_body, prefix, names):
         if name not in old_functions:
             if _is_for_pytest(name, nodes):
                 names.append(prefix + name)
-            other = other or reaches_the_old_tests(name)
+            elif reaches_the_old_tests(name):
+                others.append(_line(nodes[0]))
 
     for name, old_nodes in old_classes.items():
         new_nodes = new_classes.get(name, [])
-        other = other or len(new_nodes) != len(old_nodes)
         for index, old_node in enumerate(old_nodes):
             inner = f"{prefix}{name}."
             if index >= len(new_nodes):
-                _compare(old_node.body, [], inner, names)
+                others.append(_line(old_node, gone=True))
+                _compare(old_node.body, [], inner, names, [])
                 continue
             new_node = new_nodes[index]
-            other = other or _header(old_node) != _header(new_node)
-            other = _compare(old_node.body, new_node.body, inner, names) or other
+            if _header(old_node) != _header(new_node):
+                others.append(_line(new_node))
+            _compare(old_node.body, new_node.body, inner, names, others)
+        others += [_line(node) for node in new_nodes[len(old_nodes) :]]
     # A class with a new name has only new tests.
-    other = other or any(
-        reaches_the_old_tests(name) for name in new_classes if name not in old_classes
-    )
+    others += [
+        _line(nodes[0])
+        for name, nodes in new_classes.items()
+        if name not in old_classes and reaches_the_old_tests(name)
+    ]
 
-    # An import that is gone fails where its name is used. A new one counts
-    # when it gives another value to a name.
-    other = other or any(
-        bound == "*" or reaches_the_old_tests(bound)
-        for bound, *_ in new_imports - old_imports
-    )
+    # An import that is gone can be of a fixture, which no line names. A new
+    # one counts when it gives another value to a name.
+    others += [
+        _line(node, gone=True)
+        for key, node in old_imports.items()
+        if key not in new_imports
+    ]
+    others += [
+        _line(node)
+        for key, node in new_imports.items()
+        if key not in old_imports and (key[0] == "*" or reaches_the_old_tests(key[0]))
+    ]
 
     old_trees = Counter(_trees(old_others))
     new_trees = Counter(_trees(new_others))
-    other = other or bool(old_trees - new_trees)
+    gone = old_trees - new_trees
+    for node in old_others:
+        tree = ast.dump(node)
+        if gone[tree]:
+            gone[tree] -= 1
+            others.append(_line(node, gone=True))
     added = new_trees - old_trees
     for node in new_others:
         tree = ast.dump(node)
         if not added[tree]:
             continue
         added[tree] -= 1
-        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant):
-            # A docstring, or a value that nothing reads.
-            continue
         # Only a value for new names changes nothing for what was there, when
         # no call makes it: `pytest.importorskip` skips the module.
         assigned = _assigned(node)
         calls = any(
             isinstance(part, ast.Call | ast.NamedExpr) for part in ast.walk(node)
         )
-        other = other or assigned is None or calls
-        other = other or any(reaches_the_old_tests(name) for name in assigned or ())
-
-    return other
+        if (
+            assigned is None
+            or calls
+            or any(reaches_the_old_tests(name) for name in assigned)
+        ):
+            others.append(_line(node))
 
 
 def changed(old, new):
     """Return what a new version of a test module does to the tests it had.
 
     The names of the functions that changed or are gone, and of the new
-    fixtures and hooks of pytest. Then whether another statement can reach
-    the tests that were there. New tests don't count, and neither does what
-    only they use: a helper, a class, a constant, an import.
+    fixtures and hooks of pytest. Then the other statements that can reach
+    the tests that were there, each as a line for a person to find. New
+    tests don't count, and neither does what only they use: a helper, a
+    class, a constant, an import.
     Functions are compared by their syntax tree, which is the same after a
     change of formatting or of a comment.
     """
@@ -252,19 +332,37 @@ def changed(old, new):
         old_body = ast.parse(old).body
         new_body = ast.parse(new).body
     except (SyntaxError, ValueError):
-        return [], True
+        return [], ["Python cannot read it"]
     names = []
-    other = _compare(old_body, new_body, "", names)
-    return names, other
+    others = []
+    _compare(old_body, new_body, "", names, others)
+    return names, list(dict.fromkeys(others))
+
+
+def reaches_out(source):
+    """Return the statements of a new test module that reach the other modules."""
+    try:
+        functions, _, _, others = _scope(ast.parse(source).body)
+    except (SyntaxError, ValueError):
+        return []
+    hooks = [
+        nodes[0] for name, nodes in functions.items() if name.startswith("pytest_")
+    ]
+    magic = [node for node in others if (_assigned(node) or set()) & OUTWARD]
+    return [_line(node) for node in (*hooks, *magic)]
 
 
 def settings(text):
-    """Return what a pyproject.toml says to the checks."""
+    """Return what a pyproject.toml says to the checks, and what they run with."""
     try:
-        tool = tomllib.loads(text).get("tool", {})
+        project = tomllib.loads(text)
     except tomllib.TOMLDecodeError:
         return text
-    return {name: tool.get(name) for name in TABLES}
+    tool = project.get("tool", {})
+    return {
+        "dependency-groups": project.get("dependency-groups"),
+        **{name: tool.get(name) for name in TABLES},
+    }
 
 
 def exclusions(root):
@@ -272,7 +370,7 @@ def exclusions(root):
 
     By file: the lines that coverage excludes with the settings it finds in
     the directory, the ones it doesn't ask both branches of, and the ones
-    that mutmut doesn't change.
+    with a comment for mutmut, ruff or mypy to skip them.
     """
     cwd = Path.cwd()
     # The settings of the directory, not the ones of a coverage that runs now.
@@ -299,6 +397,7 @@ def exclusions(root):
                     number in excluded
                     or any(pattern.search(line) for pattern in partial)
                     or ("# pragma:" in line and "no mutate" in line)
+                    or IGNORED.search(line)
                 )
             ]
             if left_out:
@@ -314,9 +413,9 @@ def new_exclusions(base):
     """Return the lines that `exclusions` finds now and didn't find in a commit."""
     with tempfile.TemporaryDirectory() as directory:
         # The package and the settings of coverage, as they were.
-        configuration = {PYPROJECT, ".coveragerc", "setup.cfg", "tox.ini"}
-        names = git("ls-tree", "-r", "--name-only", "-z", base).decode().split("\0")
-        for name in names:
+        configuration = {PYPROJECT, *SETTINGS}
+        names = os.fsdecode(git("ls-tree", "-r", "--name-only", "-z", base))
+        for name in names.split("\0"):
             in_package = name.startswith(PACKAGE) and name.endswith(".py")
             if in_package or name in configuration:
                 path = Path(directory, name)
@@ -338,12 +437,12 @@ def new_exclusions(base):
 def findings(base):
     """Return what the work tree does, since a commit, that the text has to name.
 
-    The functions of each test module, the other files of the tests, the
-    files of the checks and the lines of the package that a check leaves
-    out. Then whether the package or the tests changed at all.
+    The functions of each test module, the other changes of each file of the
+    tests, the files of the checks and the lines of the package that a check
+    leaves out. Then whether the package or the tests changed at all.
     """
     functions = {}
-    tests = []
+    tests = {}
     checks = []
     code_changed = False
     for status, path, old_path in differences(base):
@@ -352,79 +451,100 @@ def findings(base):
             code_changed or path.startswith(code) or old_path.startswith(code)
         )
         if is_check(path) or is_check(old_path):
-            checks.append(path if is_check(path) else old_path)
+            checks.append(old_path if is_check(old_path) else path)
         elif PYPROJECT in (path, old_path):
             old = git("show", f"{base}:{old_path}").decode() if status != "A" else ""
             new = Path(path).read_text(encoding="utf-8") if status != "D" else ""
             if settings(old) != settings(new):
                 checks.append(PYPROJECT)
         elif status != "A" and is_test_module(old_path):
-            if path != old_path or status == "D":
-                # Gone, or with a name under which pytest may not find it.
-                tests.append(old_path)
-            if status != "D":
-                old = git("show", f"{base}:{old_path}")
-                names, other = changed(old, Path(path).read_bytes())
-                if names:
-                    functions[path] = names
-                if other and path == old_path:
-                    tests.append(path)
+            if status == "D":
+                tests[old_path] = ["gone"]
+                continue
+            names, others = changed(
+                git("show", f"{base}:{old_path}"),
+                Path(path).read_bytes(),
+            )
+            if path != old_path:
+                # pytest may not find it under the new name.
+                others.insert(0, f"now {path}")
+            if names:
+                functions[path] = names
+            if others:
+                tests[old_path] = others
         elif is_test_module(path):
             # A new module has only new tests, but a new conftest.py is for
             # the tests around it.
-            if Path(path).name == "conftest.py":
-                tests.append(path)
+            is_conftest = Path(path).name == "conftest.py"
+            others = ["new"] if is_conftest else reaches_out(Path(path).read_bytes())
+            if others:
+                tests[path] = others
         elif status != "A" and old_path.startswith("tests/"):
             # A file that the tests read.
-            tests.append(old_path)
+            tests[old_path] = ["gone" if status == "D" else "changed"]
     return functions, tests, checks, new_exclusions(base), code_changed
 
 
-def visible(body):
-    """Return the text of a pull request without its comments, which nobody reads.
-
-    A comment that never ends hides everything after it.
-    """
-    return re.sub(r"<!--.*?(-->|\Z)", "", body, flags=re.DOTALL)
-
-
 def sections(body):
-    """Return the text of each section of a pull request, by its title in lower case."""
-    texts = {}
-    title = None
-    for line in body.splitlines():
-        if line.startswith("## "):
-            title = line[3:].strip().rstrip(":").strip().lower()
-            texts[title] = []
-        elif title is not None:
-            texts[title].append(line)
-    return {title: "\n".join(lines).strip() for title, lines in texts.items()}
+    """Return what a reader sees in each section of a text, by its title in lower case.
 
-
-def unnamed(text, functions, paths):
-    """Return the functions and the paths that a text doesn't name as code.
-
-    As code is between backticks or in a block between two lines of them,
-    where a name is not a word of a sentence. `TestCase.test_one` is also
-    named as `TestCase::test_one`, as pytest writes it.
+    For each section its text, and then the code in it: the blocks between
+    two lines of backticks or of tildes, and the spans between backticks. A
+    comment and the definition of a link are not seen, and a comment that
+    never ends hides everything after it. A title is a line that starts with
+    two number signs.
     """
-    # Every other piece is a block.
-    pieces = re.split(r"^\s*```.*$", text, flags=re.MULTILINE)
-    code = pieces[1::2]
-    for piece in pieces[::2]:
-        code += re.findall(r"`([^`\n]+)`", piece)
-    code = "\n".join(code)
-    missing = []
-    for name in functions:
-        parts = r"(?:\.|::)".join(re.escape(part) for part in name.split("."))
-        if not re.search(rf"(?<![\w.]){parts}(?!\w)", code):
-            missing.append(name)
-    missing += [
-        path
-        for path in paths
-        if not re.search(rf"(?<![\w/.-]){re.escape(path)}(?![\w/-]|\.\w)", code)
+    codes = []
+
+    def keep(match):
+        code = match["block"] if match["fence"] else match["span"]
+        if code is None:
+            return ""
+        codes.append(code)
+        return f"\0{len(codes) - 1}\0"
+
+    def code_of(match):
+        return codes[int(match[1])]
+
+    found = {}
+    title = None
+    # Code is put aside first, so that a title or a comment in it is not one.
+    for line in PIECE.sub(keep, body.replace("\0", "")).splitlines():
+        heading = re.fullmatch(r"## +(.*?)[ #]*", line)
+        if heading:
+            title = heading[1].rstrip(":").strip().lower()
+            found[title] = ([], [])
+        elif title is not None:
+            text, code = found[title]
+            text.append(re.sub(r"\0(\d+)\0", code_of, line))
+            code += [codes[int(number)] for number in re.findall(r"\0(\d+)\0", line)]
+    return {
+        title: ("\n".join(text).strip(), code) for title, (text, code) in found.items()
+    }
+
+
+def unnamed(code, functions, paths):
+    """Return the functions and the paths that the code of a text doesn't name.
+
+    A name is a whole word of the code: `tests/dump/bus.sql` doesn't name
+    `bus`. `tests/test_bus.py::TestCase::test_one`, as pytest writes it, names
+    the path and `TestCase.test_one`.
+    """
+    words = set()
+    for piece in code:
+        for part in re.split(r"[\s,;]+", unicodedata.normalize("NFC", piece)):
+            word = part.strip("()[]{}'\"").removeprefix("./")
+            path, _, name = word.partition("::")
+            words |= {path, name} if path.endswith(".py") else {word}
+    return [
+        name
+        for name in (*functions, *paths)
+        if not {
+            unicodedata.normalize("NFC", name),
+            name.replace(".", "::"),
+        }
+        & words
     ]
-    return missing
 
 
 def check(base, text_file):
@@ -438,8 +558,10 @@ def check(base, text_file):
             print(f"  {path}: {', '.join(names)}")
     if tests:
         print("Files of the tests that changed in another way:")
-        for path in tests:
+        for path, others in tests.items():
             print(f"  {path}")
+            for other in others:
+                print(f"    {other}")
     if checks:
         print("Files of the checks that changed:")
         for path in checks:
@@ -465,9 +587,9 @@ def check(base, text_file):
         )
         return 0
 
-    texts = sections(visible(Path(text_file).read_text(encoding="utf-8")))
+    texts = sections(text_file.read_text(encoding="utf-8"))
     problems = []
-    missing = unnamed(texts.get(NAMED_IN, ""), names, paths)
+    missing = unnamed(texts.get(NAMED_IN, ("", []))[1], names, paths)
     if missing:
         problems.append(
             f'The section "{NAMED_IN.capitalize()}" doesn\'t have, between backticks: '
@@ -477,7 +599,7 @@ def check(base, text_file):
         problems += [
             f'There is no "## {title.capitalize()}" section, or it is empty.'
             for title in SECTIONS
-            if not texts.get(title)
+            if not texts.get(title, ("", []))[0]
         ]
     if problems:
         print("\nThe text of the pull request is not complete, see AGENTS.md:")
@@ -490,12 +612,16 @@ def check(base, text_file):
 
 def main(base="origin/main", text_file=None):
     try:
-        os.chdir(git("rev-parse", "--show-toplevel").decode().strip())
+        # Before the directory changes, which a path may start from.
+        text_file = text_file and Path(text_file).resolve()
+        os.chdir(os.fsdecode(git("rev-parse", "--show-toplevel")).strip())
         base = git("merge-base", base, "HEAD").decode().strip()
         return check(base, text_file)
     except subprocess.CalledProcessError as error:
         print(error.stderr.decode(errors="replace").strip())
-        return 2
+    except (OSError, UnicodeDecodeError) as error:
+        print(f"{type(error).__name__}: {error}")
+    return 2
 
 
 if __name__ == "__main__":
