@@ -13,6 +13,8 @@ permissions:
 
 jobs:
   text:
+    # Dependabot only changes versions, and writes its own text.
+    if: github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ubuntu-latest
 
     steps:
@@ -25,12 +27,16 @@ jobs:
     - uses: actions/setup-python@v7
       with:
         python-version: "3.14"
-    - name: Check that the text names the tests that changed
+    - name: Install coverage, which says what lines it excludes
+      run: python -m pip install coverage
+    - name: Check that the text names the tests and the checks that changed
       env:
+        # Not in the command: the text is not code to run.
         PULL_REQUEST_BODY: ${{ github.event.pull_request.body }}
       run: |
+        printf '%s' "$PULL_REQUEST_BODY" > "$RUNNER_TEMP/text.md"
         # With the script of the base branch when it has one, so that a pull
         # request is not judged by its own copy of the rules.
         git show HEAD^1:tests/pull_request.py > "$RUNNER_TEMP/pull_request.py" \
           || cp tests/pull_request.py "$RUNNER_TEMP/pull_request.py"
-        python "$RUNNER_TEMP/pull_request.py" HEAD^1
+        python "$RUNNER_TEMP/pull_request.py" HEAD^1 "$RUNNER_TEMP/text.md"

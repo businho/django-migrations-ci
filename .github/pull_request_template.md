@@ -9,11 +9,13 @@
 <!-- Each test that fails on main and passes here, with the line of its failure on main.
      "None" and the reason for a change that is not of behaviour, like a refactor. -->
 
-## Existing tests changed
+## Existing tests and checks changed
 
-<!-- Each existing test that changed or is gone, by its name, and why.
-     Each new `# pragma: no cover` or `# pragma: no mutate`, by its file, and why.
-     `python tests/pull_request.py` lists them. "None" when there is none. -->
+<!-- What `python tests/pull_request.py` lists, each name between backticks, and why:
+     each existing test, fixture or helper that changed or is gone,
+     each file of the checks: the workflows, tox.ini, the settings in pyproject.toml, AGENTS.md,
+     each file with a new line that coverage or mutmut leaves out.
+     "None" when it lists nothing. -->
 
 ## Review
 

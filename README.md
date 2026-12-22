@@ -257,7 +257,7 @@ context of the author reads the change. CI checks what a machine can check:
 * `tox -e coverage` joins the coverage of the databases and fails under 100%.
 * `tox -e mutation` fails when the tests don't notice a change to the code, see below.
 * `python tests/pull_request.py` fails when the text of the pull request doesn't name an
-  existing test that changed.
+  existing test or a check that it changes.
 
 ## Mutation tests
 
