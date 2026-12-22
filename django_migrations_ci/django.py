@@ -192,7 +192,7 @@ def load(connection, input_file, storage, *, verbosity=1):
         return
 
     sql = content.decode()
-    if connection.vendor == "oracle":
+    if connection.vendor in ("mysql", "oracle"):
         backend.load(connection, sql)
         return
 
