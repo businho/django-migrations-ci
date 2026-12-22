@@ -210,10 +210,13 @@ reuse_db_or_not = pytest.mark.parametrize(
     ids=["reuse-db", "no-reuse-db"],
 )
 
-# Tests that are the same for every database, where Oracle takes minutes.
+# Tests about the options of pytest, which are the same for every database.
+# They don't run on Oracle, the slowest one. Some of them couldn't: they read
+# the test database from here, and on Oracle each process gives a new password
+# to the test user.
 not_on_oracle = pytest.mark.skipif(
     os.getenv("DATABASES_MODULE") == "oracle",
-    reason="It is about pytest, not the database, and Oracle is slow.",
+    reason="It is about pytest, not the database.",
 )
 
 
@@ -264,7 +267,13 @@ def test_each_xdist_worker_has_a_database_from_the_cache(project, options):
     assert second.migrated == []
     assert second.tested == workers
 
+    # And once more, over the databases that the run before left.
+    third = project.pytest("--migrateci", "-n", "2", *options)
+    assert third.migrated == []
+    assert third.tested == workers
 
+
+@not_on_oracle
 def test_reuse_db_keeps_the_database_and_create_db_replaces_it(project):
     name = database_name()
     project.pytest("--migrateci", "--reuse-db")
@@ -279,6 +288,7 @@ def test_reuse_db_keeps_the_database_and_create_db_replaces_it(project):
     assert replaced.migrated == []
 
 
+@not_on_oracle
 def test_without_reuse_db_every_run_has_a_new_database(project):
     project.pytest("--migrateci")
     # The database stays after the run, as it was when migrateci made it.
