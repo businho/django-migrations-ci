@@ -17,14 +17,39 @@ def pytest_addoption(parser):
     group.addoption("--migrateci-verbose", type=int)
 
 
+def _db_unblock(config):
+    """Return what lets migrateci use the database, which pytest-django blocks."""
+    try:
+        from pytest_django import plugin  # noqa: PLC0415
+    except ImportError:
+        # Without pytest-django nothing blocks the database.
+        return nullcontext
+
+    try:
+        return config.stash[plugin.blocking_manager_key].unblock
+    except AttributeError:
+        # pytest-django<4.7 doesn't have `blocking_manager_key` defined,
+        # raising `AttributeError`.
+        return plugin._blocking_manager.unblock
+    except KeyError:
+        # pytest-django is installed and not used: -p no:django.
+        return nullcontext
+
+
 def pytest_configure(config):
     if config.option.help or not config.option.migrateci:
         return
 
-    # Make pytest-django never create db because migrateci already do it.
+    # The options of pytest-django, which may not be there.
+    create_db = getattr(config.option, "create_db", False)
+    reuse_db = getattr(config.option, "reuse_db", False)
+
+    # migrateci makes the databases, so pytest-django must keep them. With
+    # another value in any of these two, it drops the database migrateci made
+    # and runs all the migrations again.
     # It must be changed even inside the xdist worker.
-    create_db = config.option.create_db
     config.option.create_db = False
+    config.option.reuse_db = True
 
     # I want to execute only on controller (without worker_id) to avoid multiple runs.
     # It also works without pytest-xdist.
@@ -32,21 +57,12 @@ def pytest_configure(config):
     if worker_id is not None:
         return
 
-    try:
-        from pytest_django import plugin  # noqa: PLC0415
-
-        db_unblock = config.stash[plugin.blocking_manager_key].unblock
-    except AttributeError:
-        # pytest-django<4.7 doesn't have `blocking_manager_key` defined,
-        # raising `AttributeError`.
-        db_unblock = plugin._blocking_manager.unblock
-    except ImportError:
-        # pytest-django lib is not installed, do nothing and hope for the best.
-        db_unblock = nullcontext
+    db_unblock = _db_unblock(config)
 
     verbosity = config.option.migrateci_verbose
     if verbosity is None:
-        verbosity = config.option.verbose
+        # pytest -q is -1, and the command has nothing quieter than 0.
+        verbosity = max(config.option.verbose, 0)
 
     command_kwargs = {"pytest": True}
 
@@ -55,8 +71,7 @@ def pytest_configure(config):
     if parallel:
         command_kwargs["parallel"] = parallel
 
-    # Option reuse_db is from pytest-django.
-    reuse_db = getattr(config.option, "reuse_db", False)
+    # What the user asked: keep the database of the run before, or a new one.
     if reuse_db and not create_db:
         command_kwargs["reuse_db"] = True
 

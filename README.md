@@ -46,6 +46,10 @@ pytest --migrateci --reuse-db
 
 The recommended way to work with it is configuring default [pytest `addopts`](https://docs.pytest.org/en/stable/example/simple.html#how-to-change-command-line-options-defaults) with `--migrateci --reuse-db` to run without recreating database. When you want to recreate, run pytest with `--create-db` that has precedence over `--reuse-db`.
 
+With `--migrateci`, `pytest-django` uses the databases that `migrateci` made and
+keeps them after the run. Without `--reuse-db`, every run makes them again from
+the cache.
+
 
 ## Parallel tests
 

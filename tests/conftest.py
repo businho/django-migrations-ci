@@ -55,50 +55,65 @@ def remove_sqlite3_files():
     _rm(pathname)
 
 
+def _drop_databases_named_test(connection, list_databases):
+    with connection.cursor() as cursor:
+        cursor.execute(list_databases)
+        dbs = {db for (db,) in cursor.fetchall()}
+
+    for db in dbs:
+        if db.startswith("test_"):
+            connection.creation._destroy_test_db(db, verbosity=True)
+
+
+def _drop_oracle_test_user(connection):
+    # A failed test may leave the connection as the test user.
+    oracle.restore_user(connection)
+    params = connection.creation._get_test_db_params()
+    with connection.cursor() as cursor:
+        for statement in (
+            "DROP USER %(user)s CASCADE",
+            "DROP TABLESPACE %(tblspace)s INCLUDING CONTENTS AND DATAFILES",
+            "DROP TABLESPACE %(tblspace_temp)s INCLUDING CONTENTS AND DATAFILES",
+        ):
+            with contextlib.suppress(DatabaseError):
+                cursor.execute(statement % params)
+
+
+def drop_all_test_databases():
+    """Drop the test databases of every vendor, and their clones.
+
+    The cache stays: it is how a CI job starts when it restores the cache.
+    The sqlite files are the ones of the current directory.
+    """
+    _rm("dbtest*.sqlite3*")
+    for connection in django.get_unique_connections():
+        if connection.vendor == "postgresql":
+            _drop_databases_named_test(connection, "select datname FROM pg_database")
+        elif connection.vendor == "mysql":
+            _drop_databases_named_test(connection, "SHOW DATABASES")
+        elif connection.vendor == "oracle":
+            _drop_oracle_test_user(connection)
+
+
 @pytest.fixture(autouse=True)
 def drop_postgresql_test_databases():
     for connection in django.get_unique_connections():
-        if connection.vendor != "postgresql":
-            continue
-        with connection.cursor() as cursor:
-            cursor.execute("select datname FROM pg_database")
-            dbs = {db for (db,) in cursor.fetchall()}
-
-        for db in dbs:
-            if db.startswith("test_"):
-                connection.creation._destroy_test_db(db, verbosity=True)
+        if connection.vendor == "postgresql":
+            _drop_databases_named_test(connection, "select datname FROM pg_database")
 
 
 @pytest.fixture(autouse=True)
 def drop_mysql_test_databases():
     for connection in django.get_unique_connections():
-        if connection.vendor != "mysql":
-            continue
-        with connection.cursor() as cursor:
-            cursor.execute("SHOW DATABASES")
-            dbs = {db for (db,) in cursor.fetchall()}
-
-        for db in dbs:
-            if db.startswith("test_"):
-                connection.creation._destroy_test_db(db, verbosity=True)
+        if connection.vendor == "mysql":
+            _drop_databases_named_test(connection, "SHOW DATABASES")
 
 
 @pytest.fixture(autouse=True)
 def drop_oracle_test_user():
     for connection in django.get_unique_connections():
-        if connection.vendor != "oracle":
-            continue
-        # A failed test may leave the connection as the test user.
-        oracle.restore_user(connection)
-        params = connection.creation._get_test_db_params()
-        with connection.cursor() as cursor:
-            for statement in (
-                "DROP USER %(user)s CASCADE",
-                "DROP TABLESPACE %(tblspace)s INCLUDING CONTENTS AND DATAFILES",
-                "DROP TABLESPACE %(tblspace_temp)s INCLUDING CONTENTS AND DATAFILES",
-            ):
-                with contextlib.suppress(DatabaseError):
-                    cursor.execute(statement % params)
+        if connection.vendor == "oracle":
+            _drop_oracle_test_user(connection)
 
 
 @pytest.fixture(autouse=True)
