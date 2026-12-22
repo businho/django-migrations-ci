@@ -197,8 +197,8 @@ jobs:
 
   mutation:
     # Changes the code a piece at a time and checks that a test fails for each
-    # change: it finds the code that the tests run without checking.
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    # change: it finds the code that the tests run without checking. On every
+    # pull request, so that new code without such a test fails there.
     runs-on: ubuntu-latest
     timeout-minutes: 120
     services:

@@ -254,8 +254,8 @@ changes the code of the package, a piece at a time, and each change has to make 
 A change that no test notices is printed at the end, and the run fails.
 
 It runs the tests on sqlite, PostgreSQL and MySQL, one after the other: each database only
-tries the changes that the ones before didn't notice. It takes 10 minutes on a fast machine.
-CI runs it every Monday, and when the workflow is started by hand.
+tries the changes that the ones before didn't notice. It takes 10 minutes on a fast machine
+and about 15 minutes in CI, which runs it on every pull request.
 
 For a change that is left, write the test that notices it. When no test could, because the
 changed code does the same as the original, mark the line with `# pragma: no mutate` and say
