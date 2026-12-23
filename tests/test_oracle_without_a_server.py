@@ -316,7 +316,7 @@ class DataCursor:
 
 
 def test_dump_rows_with_a_value_for_no_column():
-    """A row that is not what the query asked for stops the dump."""
+    """A row longer than its columns stops the dump: no value is left out."""
     # A number comes as text, which keeps all its digits.
     data_cursor = DataCursor([("1", "one"), ("2", "two", "a value for no column")])
     connection = SimpleNamespace(cursor=lambda: contextlib.nullcontext(data_cursor))

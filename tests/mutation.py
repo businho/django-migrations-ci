@@ -77,8 +77,8 @@ def part(value):
     """Return the last digits of the numbers of the mutants of a part.
 
     The mutants of a function are numbered from 1, and the name of a mutant
-    ends with its number: the mutants of a function go to different parts. Of
-    2, 5 or 10 parts, each one has as many digits as the others.
+    ends with its number: a part has the mutants whose number ends with one of
+    its digits. Of 2, 5 or 10 parts, each one has as many digits as the others.
     """
     try:
         number, parts = map(int, value.split("/"))

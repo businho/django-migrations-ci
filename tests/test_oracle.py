@@ -753,6 +753,25 @@ OBJECTS = [
     )
     """,
     "CREATE INDEX item_note ON item (note)",
+    """
+    CREATE TRIGGER lower_note BEFORE INSERT ON item FOR EACH ROW
+    BEGIN
+        :NEW.note := LOWER(:NEW.note);
+    END;
+    """,
+    # In partitions, and each partition in two: the table, its index and its text.
+    # With names: a dump gives a name to what Oracle named, and it is the same
+    # name, but then Oracle doesn't say that it was generated.
+    """
+    CREATE TABLE event (id NUMBER, day NUMBER, text CLOB)
+    PARTITION BY RANGE (day) SUBPARTITION BY HASH (id) (
+        PARTITION early VALUES LESS THAN (10)
+            (SUBPARTITION early_a, SUBPARTITION early_b),
+        PARTITION late VALUES LESS THAN (MAXVALUE)
+            (SUBPARTITION late_a, SUBPARTITION late_b)
+    )
+    """,
+    "CREATE INDEX event_day ON event (day) LOCAL",
     "CREATE SYNONYM things FOR item",
     """
     CREATE TYPE pair AS OBJECT (
@@ -807,6 +826,8 @@ OBJECTS = [
     "INSERT INTO item VALUES (2, 1, 2, 'c')",
     "INSERT INTO item VALUES (1, 2, 1, 'b')",
     "INSERT INTO item VALUES (1, 1, 1, 'a')",
+    "INSERT INTO event VALUES (1, 5, 'before')",
+    "INSERT INTO event VALUES (2, 15, 'after')",
     "SELECT counter.NEXTVAL FROM DUAL",
     "SELECT counter.NEXTVAL FROM DUAL",
 ]
@@ -814,8 +835,8 @@ OBJECTS = [
 # What a dump keeps, without the names that Oracle gives to what has none.
 STATE = [
     """
-    SELECT object_type, object_name, status FROM user_objects
-    WHERE generated = 'N' ORDER BY object_type, object_name
+    SELECT object_type, object_name, subobject_name, status FROM user_objects
+    WHERE generated = 'N' ORDER BY object_type, object_name, subobject_name
     """,
     """
     SELECT table_name, constraint_type, status, COUNT(*) FROM user_constraints
@@ -823,6 +844,13 @@ STATE = [
     ORDER BY table_name, constraint_type
     """,
     "SELECT table_name, comments FROM user_tab_comments ORDER BY table_name",
+    # With what Oracle names: the parts of a partition, the text of a table.
+    """
+    SELECT object_type, COUNT(*) FROM user_objects
+    GROUP BY object_type ORDER BY object_type
+    """,
+    "SELECT id, day, TO_CHAR(text) FROM event ORDER BY id",
+    "SELECT id FROM event PARTITION (late)",
     "SELECT * FROM keyless",
     "SELECT * FROM owner ORDER BY id",
     "SELECT * FROM things ORDER BY code, part",
@@ -849,6 +877,9 @@ def test_dump_and_load_objects_of_each_type(tmp_path):
         with connection.connection.cursor() as cursor:
             _execute(cursor, *OBJECTS, oracle.COMPILE_SCHEMA)
             before = [_query(cursor, query) for query in STATE]
+            # An object of each type that a dump has.
+            types = {object_type for object_type, _ in _query(cursor, oracle.OBJECTS)}
+            assert types == oracle.SUPPORTED_OBJECT_TYPES
         connection.connection.commit()
         django.dump(connection, "dump", storage, verbosity=0)
 
@@ -871,12 +902,13 @@ def test_dump_and_load_objects_of_each_type(tmp_path):
             # The objects are valid with no query to compile them first.
             after = [_query(cursor, query) for query in STATE]
             assert after == before
-            assert {status for _, _, status in after[0]} == {"VALID"}
+            assert {status for *_, status in after[0]} == {"VALID"}
 
             # A sequence never gives a value again.
             ((counter,),) = _query(cursor, "SELECT counter.NEXTVAL FROM DUAL")
             assert counter > 6
-            cursor.callproc("add_note", ["d"])
+            # The trigger writes it in lower case.
+            cursor.callproc("add_note", ["D"])
             assert _query(cursor, "SELECT * FROM item WHERE note = 'd'") == [
                 (4, 1, 1, "d")
             ]

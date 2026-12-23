@@ -255,7 +255,7 @@ def dump(connection, output_file):
         f.writelines(
             # JSON in ASCII: the same bytes in the encoding of any reader.
             json.dumps(entry).encode() + b"\n"
-            # Database is python-oracledb.
+            # Database is python-oracledb, or cx_Oracle in Django 5.2 without it.
             for entry in _dump(cursor, connection.Database)
         )
 
