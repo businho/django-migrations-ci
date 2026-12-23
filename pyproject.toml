@@ -145,12 +145,16 @@ ignore = [
 "django_migrations_ci/backends/oracle.py" = ["S608"]
 # A script: it runs mutmut and prints its report.
 "tests/mutation.py" = ["S603", "T201"]
+# A script: it runs git and prints its report.
+"tests/pull_request.py" = ["S603", "T201"]
 
 [tool.mutmut]
 source_paths = ["django_migrations_ci"]
 # Not Oracle yet, where each test takes more than 10 seconds: not its backend,
 # and not what the other files do only on Oracle, which has a pragma there.
 do_not_mutate = ["django_migrations_ci/backends/oracle.py"]
+# The tests run in a copy, and one of them reads the template of a pull request.
+also_copy = [".github/"]
 pytest_add_cli_args_test_selection = ["tests/"]
 pytest_add_cli_args = ["--no-cov", "-p", "no:cacheprovider"]
 do_not_mutate_patterns = [

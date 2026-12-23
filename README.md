@@ -247,6 +247,18 @@ from 0 to N-1.
 * On sqlite3, a `db.sqlite3` generate `db.sqlite3_gwN` files.
 * On other databases, a `db` generate `test_db_gwN`.
 
+## Pull requests
+
+[AGENTS.md](AGENTS.md) has the rules for a pull request, written for the AI agents that
+write most of the code now, and valid for a person too. In short: a change comes with a test
+that fails without it, an existing test only changes in the open, and someone without the
+context of the author reads the change. CI checks what a machine can check:
+
+* `tox -e coverage` joins the coverage of the databases and fails under 100%.
+* `tox -e mutation` fails when the tests don't notice a change to the code, see below.
+* The `Pull request` workflow fails when the text of the pull request doesn't name an
+  existing test or a check that it changes. `python tests/pull_request.py` lists them.
+
 ## Mutation tests
 
 `tox -e mutation` checks the tests themselves. [mutmut](https://github.com/boxed/mutmut)

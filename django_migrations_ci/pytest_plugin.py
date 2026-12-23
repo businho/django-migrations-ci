@@ -67,7 +67,7 @@ def pytest_configure(config):
         # pytest -q is -1, and the command has nothing quieter than 0.
         verbosity = max(config.option.verbose, 0)
 
-    command_kwargs = {"pytest": True}
+    command_kwargs = {"pytest": True, "verbosity": verbosity}
 
     # Option numprocesses is from pytest-xdist and doesn't exist if it is not installed.
     parallel = getattr(config.option, "numprocesses", None)
@@ -83,8 +83,6 @@ def pytest_configure(config):
         command_kwargs["storage_class"] = config.option.migrateci_storage
     if config.option.migrateci_depth is not None:
         command_kwargs["depth"] = config.option.migrateci_depth
-    if verbosity is not None:
-        command_kwargs["verbosity"] = verbosity
 
     with db_unblock():
         call_command("migrateci", **command_kwargs)

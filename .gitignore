@@ -8,6 +8,7 @@ dist/
 mutants/
 
 .coverage
+.coverage.*
 .python-version
 *.sqlite3
 coverage*.xml

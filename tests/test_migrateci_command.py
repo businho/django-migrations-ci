@@ -7,7 +7,7 @@ from typing import ClassVar
 
 import pytest
 from django.conf import settings
-from django.core.files.storage import FileSystemStorage
+from django.core.files.storage import FileSystemStorage, InMemoryStorage
 from django.core.management import execute_from_command_line
 from django.db import connections
 from django.db.utils import OperationalError
@@ -386,6 +386,29 @@ def test_default_location(monkeypatch, tmpdir):
     cli(storage="tests.test_migrateci_command.StorageSpy")
     assert StorageSpy.initialized_with[-1] == str(tmpdir / ".migrateci")
     assert any((tmpdir / ".migrateci").listdir())
+
+
+class MemoryStorageSpy(InMemoryStorage):
+    """A storage that is not on the file system, as one of a cloud is not."""
+
+    instances: ClassVar[list["MemoryStorageSpy"]] = []
+
+    def __init__(self, location):
+        super().__init__(location)
+        self.initialized_with = location
+        self.instances.append(self)
+
+
+def test_storage_that_is_not_on_the_file_system(monkeypatch, tmpdir):
+    monkeypatch.chdir(tmpdir)
+    cli(storage="tests.test_migrateci_command.MemoryStorageSpy", location="a/cache")
+    storage = MemoryStorageSpy.instances[-1]
+    # The location is for the storage to read as it wants: it is not a
+    # directory of this machine to make.
+    assert storage.initialized_with == "a/cache"
+    assert not (tmpdir / "a").exists()
+    _, files = storage.listdir("")
+    assert [name for name in files if name.startswith("migrateci-")]
 
 
 def test_storages_alias_without_options(tmpdir):

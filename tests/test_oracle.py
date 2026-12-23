@@ -191,6 +191,22 @@ def test_dump_and_load(tmp_path):
                 cursor.execute("INSERT INTO a_child (parent_id) VALUES (99)")
 
 
+def test_dump_and_load_a_table_without_a_primary_key(tmp_path):
+    connection = connections["default"]
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        with connection.cursor() as cursor:
+            # Not a table of Django, which always has one: no order for its rows.
+            cursor.execute("CREATE TABLE keyless (name NVARCHAR2(20))")
+            cursor.execute("INSERT INTO keyless VALUES ('one')")
+        oracle.dump(connection, tmp_path / "dump")
+
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        oracle.load(connection, (tmp_path / "dump").read_text())
+        assert _fetchall(connection, "SELECT name FROM keyless") == [("one",)]
+
+
 def test_dump_unsupported_object(tmp_path):
     connection = connections["default"]
     django.create_test_db(connection, verbosity=0)
