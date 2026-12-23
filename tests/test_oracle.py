@@ -868,6 +868,49 @@ def _create_test_db_for_every_type(connection):
         cursor.execute(f"GRANT CREATE SYNONYM, CREATE TYPE TO {user}")
 
 
+def test_load_compiles_a_schema_with_no_trigger(tmp_path):
+    """A dump ends with the compile for what Oracle compiles, or for a trigger.
+
+    The schema with an object of each type has both. This one has no trigger,
+    and a function that a load creates before the view that it reads: the
+    function is invalid until something compiles it.
+    """
+    connection = connections["default"]
+    storage = FileSystemStorage(tmp_path)
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            _execute(
+                cursor,
+                "CREATE TABLE item (id NUMBER)",
+                "CREATE VIEW items AS SELECT id FROM item",
+                """
+                CREATE FUNCTION count_items RETURN NUMBER IS
+                    items_found NUMBER;
+                BEGIN
+                    SELECT COUNT(*) INTO items_found FROM items;
+                    RETURN items_found;
+                END;
+                """,
+            )
+        django.dump(connection, "dump", storage, verbosity=0)
+
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        django.load(connection, "dump", storage, verbosity=0)
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            objects = (
+                "SELECT object_name, status FROM user_objects ORDER BY object_name"
+            )
+            assert _query(cursor, objects) == [
+                ("COUNT_ITEMS", "VALID"),
+                ("ITEM", "VALID"),
+                ("ITEMS", "VALID"),
+            ]
+
+
 def test_dump_and_load_objects_of_each_type(tmp_path):
     connection = connections["default"]
     storage = FileSystemStorage(tmp_path)
