@@ -121,6 +121,19 @@ EMPTY_LOB_EXPRESSIONS = {
     "nclob": "COALESCE(TO_NCLOB({}), TO_NCLOB(EMPTY_CLOB()))",
 }
 
+# The test user of Django, for a cursor of Django.
+USERS = "SELECT 1 FROM all_users WHERE username = %s"
+
+# Dropped objects stay in the recycle bin, with other names.
+OBJECTS = """
+    SELECT object_type, object_name FROM user_objects
+    WHERE object_name NOT LIKE 'BIN$%' ORDER BY object_type, object_name
+"""
+# The sequences of identity columns are created with their tables.
+SEQUENCES = """
+    SELECT object_name FROM user_objects
+    WHERE object_type = 'SEQUENCE' AND generated = 'N'
+"""
 # Nested, IOT overflow and secondary tables are created with their parents.
 TABLES = """
     SELECT table_name FROM user_tables
@@ -152,6 +165,26 @@ PRIMARY_KEYS = """
     WHERE c.constraint_type = 'P'
     ORDER BY c.table_name, cc.position
 """
+SYNONYMS = "SELECT synonym_name FROM user_synonyms"
+# The objects of one of the PLSQL_OBJECT_TYPES.
+PLSQL_OBJECTS = """
+    SELECT object_name FROM user_objects
+    WHERE object_type = '{}' AND generated = 'N'
+"""
+VIEWS = "SELECT view_name FROM user_views"
+TRIGGERS = """
+    SELECT trigger_name FROM user_triggers WHERE trigger_name NOT LIKE 'BIN$%'
+"""
+TABLE_COMMENTS = f"""
+    SELECT table_name, comments FROM user_tab_comments
+    WHERE comments IS NOT NULL AND table_name IN ({TABLES} UNION {VIEWS})
+    ORDER BY table_name
+"""
+COLUMN_COMMENTS = f"""
+    SELECT table_name, column_name, comments FROM user_col_comments
+    WHERE comments IS NOT NULL AND table_name IN ({TABLES} UNION {VIEWS})
+    ORDER BY table_name, column_name
+"""
 IDENTITY_COLUMNS = f"""
     SELECT i.table_name, i.column_name, i.generation_type, c.default_on_null,
            i.sequence_name, s.last_number, s.min_value, s.increment_by,
@@ -163,6 +196,9 @@ IDENTITY_COLUMNS = f"""
     WHERE i.table_name IN ({TABLES})
     ORDER BY i.table_name, i.column_name
 """
+
+# An identity that takes the ids of the rows of a dump, while they are loaded.
+BY_DEFAULT = ("BY DEFAULT", "NO")
 
 # DDL of all objects of a type, as statements separated by NUL characters.
 # One DBMS_METADATA.GET_DDL call for each object is too slow.
@@ -214,12 +250,14 @@ def dump(connection, output_file):
     connection.ensure_connection()
     with (
         connection.connection.cursor() as cursor,
-        open(output_file, "w", encoding="utf-8") as f,
+        open(output_file, "wb") as f,
     ):
-        # Database is python-oracledb, or cx_Oracle in Django<5.
-        for entry in _dump(cursor, connection.Database):
-            f.write(json.dumps(entry))
-            f.write("\n")
+        f.writelines(
+            # JSON in ASCII: the same bytes in the encoding of any reader.
+            json.dumps(entry).encode() + b"\n"
+            # Database is python-oracledb, or cx_Oracle in Django<5.
+            for entry in _dump(cursor, connection.Database)
+        )
 
 
 def load(connection, content):
@@ -253,7 +291,7 @@ def database_exists(connection, database_name):
     # The test database is the test user, database_name is the service name.
     username = connection.creation._test_database_user().upper()
     with connection.creation._maindb_connection.cursor() as cursor:
-        cursor.execute("SELECT 1 FROM all_users WHERE username = %s", [username])
+        cursor.execute(USERS, [username])
         return cursor.fetchone() is not None
 
 
@@ -275,7 +313,8 @@ def restore_user(connection):
     """Undo Django's switch to the test user, done when creating it.
 
     Django creates the test user with a random password when TEST["PASSWORD"]
-    is not set, so it is saved there to connect again with `test_user`.
+    is not set, so it is saved there to connect again with `test_user`. A
+    password that was set there is the one that Django used.
     """
     settings_dict = connection.settings_dict
     if "SAVED_USER" not in settings_dict:
@@ -284,8 +323,7 @@ def restore_user(connection):
         settings_dict["TEST"],
         settings.DATABASES[connection.alias]["TEST"],
     ):
-        if test_settings.get("PASSWORD") is None:
-            test_settings["PASSWORD"] = settings_dict["PASSWORD"]
+        test_settings["PASSWORD"] = settings_dict["PASSWORD"]
     _set_credentials(
         connection,
         settings_dict["SAVED_USER"],
@@ -316,11 +354,7 @@ def _dump(cursor, database):
     def ddl(object_type, names):
         return _fetch_ddl(cursor, database, object_type, names)
 
-    yield from ddl(
-        "SEQUENCE",
-        "SELECT object_name FROM user_objects "
-        "WHERE object_type = 'SEQUENCE' AND generated = 'N'",
-    )
+    yield from ddl("SEQUENCE", SEQUENCES)
     yield from ddl("TABLE", TABLES)
 
     # Like pg_dump, load the data before creating indexes and foreign keys,
@@ -335,23 +369,16 @@ def _dump(cursor, database):
             identity_columns.get(table, []),
         )
 
-    yield from ddl("SYNONYM", "SELECT synonym_name FROM user_synonyms")
+    yield from ddl("SYNONYM", SYNONYMS)
     compiled = []
     for object_type, metadata_object_type in PLSQL_OBJECT_TYPES.items():
-        compiled += ddl(
-            metadata_object_type,
-            "SELECT object_name FROM user_objects "
-            f"WHERE object_type = '{object_type}' AND generated = 'N'",
-        )
-    compiled += ddl("VIEW", "SELECT view_name FROM user_views")
+        compiled += ddl(metadata_object_type, PLSQL_OBJECTS.format(object_type))
+    compiled += ddl("VIEW", VIEWS)
     yield from compiled
     yield from ddl("INDEX", INDEXES)
     yield from ddl("REF_CONSTRAINT", FOREIGN_KEYS)
     # Triggers are created after the data, so they don't fire while loading.
-    triggers = ddl(
-        "TRIGGER",
-        "SELECT trigger_name FROM user_triggers WHERE trigger_name NOT LIKE 'BIN$%'",
-    )
+    triggers = ddl("TRIGGER", TRIGGERS)
     yield from triggers
     yield from _dump_comments(cursor)
     if compiled or triggers:
@@ -359,16 +386,21 @@ def _dump(cursor, database):
 
 
 def _dump_rows(cursor, table, columns, primary_key, identity_columns):
-    kinds = [_column_kind(table, column, data_type) for column, data_type in columns]
+    # The name of each column, between quotes, and the kind of its values.
+    columns = [
+        (f'"{column}"', _column_kind(table, column, data_type))
+        for column, data_type in columns
+    ]
+    kinds = [kind for _, kind in columns]
     select_list = ", ".join(
-        SELECT_EXPRESSIONS.get(kind, "{}").format(f'"{column}"')
-        for (column, _), kind in zip(columns, kinds, strict=True)
+        SELECT_EXPRESSIONS.get(kind, "{}").format(name) for name, kind in columns
     )
     query = f'SELECT {select_list} FROM "{table}"'
     if primary_key:
-        query += " ORDER BY " + ", ".join(f'"{column}"' for column in primary_key)
+        order = ", ".join(f'"{column}"' for column in primary_key)
+        query += f" ORDER BY {order}"
 
-    column_list = ", ".join(f'"{column}"' for column, _ in columns)
+    column_list = ", ".join(name for name, _ in columns)
 
     def insert(empty_lobs):
         binds = []
@@ -390,21 +422,17 @@ def _dump_rows(cursor, table, columns, primary_key, identity_columns):
         for column, generation_type, _, _ in identity_columns:
             if generation_type == "ALWAYS":
                 # To load the ids of the rows.
-                yield {"sql": _identity_sql(table, column, "BY DEFAULT", "NO")}
+                yield {"sql": _identity_sql(table, column, *BY_DEFAULT)}
 
         while rows:
             # Rows with empty LOBs are inserted apart, to create the empty LOBs.
             batches = {}
             for row in rows:
-                values = [
-                    _encode(kind, value) for kind, value in zip(kinds, row, strict=True)
-                ]
+                values = list(map(_encode, kinds, row))
                 empty_lobs = tuple(
                     position
-                    for position, (kind, value) in enumerate(
-                        zip(kinds, values, strict=True), 1
-                    )
-                    if kind in EMPTY_LOB_EXPRESSIONS and value == ""
+                    for position, kind in enumerate(kinds, start=1)
+                    if kind in EMPTY_LOB_EXPRESSIONS and values[position - 1] == ""
                 )
                 batches.setdefault(empty_lobs, []).append(values)
             for empty_lobs, batch in batches.items():
@@ -437,7 +465,7 @@ def _settle_identities(cursor):
     Return the identity columns of each table, with their next values.
     """
     identity_columns = {}
-    restarted = False
+    restarts = []
     for (
         table,
         column,
@@ -449,14 +477,14 @@ def _settle_identities(cursor):
         increment_by,
         cycle_flag,
     ) in _rows(cursor, IDENTITY_COLUMNS):
-        if cycle_flag == "N" and increment_by > 0 and last_number == min_value:
+        if cycle_flag == "N" and increment_by >= 1 and last_number == min_value:
             # Never used: nothing in memory, and no DDL to run. Most tables of
             # a migrated database are like this.
             next_value = last_number
         else:
             cursor.execute(f'SELECT "{sequence}".NEXTVAL FROM DUAL')
             (next_value,) = cursor.fetchone()
-            cursor.execute(
+            restarts.append(
                 _identity_sql(
                     table,
                     column,
@@ -465,13 +493,13 @@ def _settle_identities(cursor):
                     next_value,
                 )
             )
-            restarted = True
         identity_columns.setdefault(table, []).append(
             (column, generation_type, default_on_null, int(next_value))
         )
-    if restarted:
+    if restarts:
         # Views and PL/SQL that use a changed table are invalid until compiled.
-        cursor.execute(COMPILE_SCHEMA)
+        for statement in [*restarts, COMPILE_SCHEMA]:
+            cursor.execute(statement)
     return identity_columns
 
 
@@ -485,32 +513,17 @@ def _identity_sql(table, column, generation_type, default_on_null, start_with=No
 
 
 def _dump_comments(cursor):
-    names = f"{TABLES} UNION SELECT view_name FROM user_views"
-    for name, comment in _rows(
-        cursor,
-        "SELECT table_name, comments FROM user_tab_comments "
-        f"WHERE comments IS NOT NULL AND table_name IN ({names}) "
-        "ORDER BY table_name",
-    ):
+    for name, comment in _rows(cursor, TABLE_COMMENTS):
         yield {"sql": f'COMMENT ON TABLE "{name}" IS {_literal(comment)}'}
 
-    for name, column, comment in _rows(
-        cursor,
-        "SELECT table_name, column_name, comments FROM user_col_comments "
-        f"WHERE comments IS NOT NULL AND table_name IN ({names}) "
-        "ORDER BY table_name, column_name",
-    ):
+    for name, column, comment in _rows(cursor, COLUMN_COMMENTS):
         yield {"sql": f'COMMENT ON COLUMN "{name}"."{column}" IS {_literal(comment)}'}
 
 
 def _check_object_types(cursor):
     unsupported = [
         f"{object_type} {name}"
-        for object_type, name in _rows(
-            cursor,
-            "SELECT object_type, object_name FROM user_objects "
-            "WHERE object_name NOT LIKE 'BIN$%' ORDER BY object_type, object_name",
-        )
+        for object_type, name in _rows(cursor, OBJECTS)
         if object_type not in SUPPORTED_OBJECT_TYPES
     ]
     if unsupported:

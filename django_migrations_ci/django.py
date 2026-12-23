@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 def _get_db_backend(connection):
     vendor_map = {
         "mysql": "django_migrations_ci.backends.mysql",
-        "oracle": "django_migrations_ci.backends.oracle",  # pragma: no mutate
+        "oracle": "django_migrations_ci.backends.oracle",
         "postgresql": "django_migrations_ci.backends.postgresql",
         "sqlite": "django_migrations_ci.backends.sqlite",
     }
@@ -38,7 +38,7 @@ def create_test_db(connection, *, keepdb=False, verbosity):
         autoclobber=True,
         keepdb=keepdb,
     )
-    if connection.vendor == "oracle":  # pragma: no mutate block
+    if connection.vendor == "oracle":
         backend.restore_user(connection)
     return database_name, database_created
 
@@ -74,7 +74,7 @@ def setup_test_db(*, verbosity):
     # because it run the setup only one time and other parts of testing understand that.
     for connection in unique_connections:
         _use_database(connection, database_names[connection.alias])
-        if connection.vendor == "oracle":  # pragma: no mutate block
+        if connection.vendor == "oracle":
             _get_db_backend(connection).restore_user(connection)
 
 
@@ -194,7 +194,7 @@ def load(connection, input_file, storage, *, verbosity):
         return
 
     sql = content.decode()
-    if connection.vendor == "oracle":  # pragma: no mutate block
+    if connection.vendor == "oracle":
         backend.load(connection, sql)
         return
 

@@ -150,9 +150,6 @@ ignore = [
 
 [tool.mutmut]
 source_paths = ["django_migrations_ci"]
-# Not Oracle yet, where each test takes more than 10 seconds: not its backend,
-# and not what the other files do only on Oracle, which has a pragma there.
-do_not_mutate = ["django_migrations_ci/backends/oracle.py"]
 # The tests run in a copy, and one of them reads the template of a pull request.
 also_copy = [".github/"]
 pytest_add_cli_args_test_selection = ["tests/"]
