@@ -263,11 +263,23 @@ context of the author reads the change. CI checks what a machine can check:
 
 `tox -e mutation` checks the tests themselves. [mutmut](https://github.com/boxed/mutmut)
 changes the code of the package, a piece at a time, and each change has to make a test fail.
-A change that no test notices is printed at the end, and the run fails.
+A change that no test notices is printed at the end, and the run fails. It also fails when
+a database doesn't answer after its changes, because a test fails for that too.
 
-It runs the tests on sqlite, PostgreSQL and MySQL, one after the other: each database only
-tries the changes that the ones before didn't notice. It takes 10 minutes on a fast machine
-and about 15 minutes in CI, which runs it on every pull request.
+It runs the tests on sqlite, PostgreSQL, MySQL and Oracle, one after the other: each
+database only tries the changes that the ones before didn't notice. On Oracle, where a test
+of a command takes more than 10 seconds, only the tests of `tests/test_oracle*.py` run:
+the code that only runs on Oracle has its tests there.
+
+It takes long, most of the time on Oracle. CI runs it on every pull request in five jobs,
+each with a part of the changes:
+
+```bash
+tox -e mutation
+# Only one database, or one of the five parts.
+tox -e mutation -- sqlite
+tox -e mutation -- --part 2/5
+```
 
 For a change that is left, write the test that notices it. When no test could, because the
 changed code does the same as the original, mark the line with `# pragma: no mutate` and say
@@ -275,7 +287,9 @@ why in a comment.
 
 What it doesn't cover yet:
 
-* Oracle, where each test takes more than 10 seconds.
 * Functions with a decorator, such as a context manager: mutmut doesn't change them.
+* The constants of a module, such as the queries of the Oracle backend: mutmut only changes
+  the code of a function. The tests have objects that a query has to find and objects that
+  it has to leave out, but not for each of its conditions.
 * The pytest plugin when it runs in another process: only the tests that call it in the
   process of the test count.

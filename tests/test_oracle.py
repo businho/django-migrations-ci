@@ -1,9 +1,12 @@
 import datetime as dt
 import decimal
+import json
 import os
 import re
 
+import django as djangoframework
 import pytest
+from django.core.files.storage import FileSystemStorage
 from django.db import IntegrityError, connections
 
 from django_migrations_ci import django
@@ -232,3 +235,727 @@ def test_dump_unsupported_column(tmp_path):
             match=re.escape("Can't dump Oracle ROWID column T.ID."),
         ):
             oracle.dump(connection, tmp_path / "dump")
+
+
+@pytest.fixture
+def connection():
+    """Connect as the test user, which has no object yet."""
+    connection = connections["default"]
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        connection.ensure_connection()
+        yield connection
+
+
+@pytest.fixture
+def cursor(connection):
+    """Open a cursor of python-oracledb, as the backend does for its binds."""
+    with connection.connection.cursor() as cursor:
+        yield cursor
+
+
+def _execute(cursor, *statements):
+    for statement in statements:
+        cursor.execute(statement)
+
+
+def _query(cursor, query):
+    """Return the rows of a query, with the content of their LOBs."""
+    cursor.execute(query)
+    return [
+        tuple(value.read() if hasattr(value, "read") else value for value in row)
+        for row in cursor.fetchall()
+    ]
+
+
+def _load(connection, statements):
+    oracle.load(connection, "\n".join(json.dumps(entry) for entry in statements))
+
+
+def test_database_exists():
+    connection = connections["default"]
+    name = connection.creation._get_test_db_name()
+
+    assert oracle.database_exists(connection, name) is False
+    django.create_test_db(connection, verbosity=0)
+    assert oracle.database_exists(connection, name) is True
+
+
+def test_create_test_db_leaves_the_connection_of_the_main_user(monkeypatch):
+    """Django leaves it as the test user, who cannot make the next test user."""
+    connection = connections["default"]
+    main_user = connection.settings_dict["USER"]
+    # As in the first test of a run: Django makes a password for the test user.
+    monkeypatch.delitem(connection.settings_dict["TEST"], "PASSWORD", raising=False)
+
+    django.create_test_db(connection, verbosity=0)
+
+    assert connection.settings_dict["USER"] == main_user
+    assert _fetchall(connection, "SELECT USER FROM DUAL") == [(main_user.upper(),)]
+    # With the password that Django made for the test user.
+    with django.test_db(connection):
+        assert _fetchall(connection, "SELECT USER FROM DUAL") == [
+            (f"TEST_{main_user}".upper(),)
+        ]
+    assert _fetchall(connection, "SELECT USER FROM DUAL") == [(main_user.upper(),)]
+
+
+def test_setup_test_db_leaves_the_connection_of_the_main_user(monkeypatch):
+    """As when it creates the test user: here Django migrates it too."""
+    # What a command does before it runs: the migrations need the apps.
+    djangoframework.setup()
+    connection = connections["default"]
+    main_user = connection.settings_dict["USER"]
+    monkeypatch.delitem(connection.settings_dict["TEST"], "PASSWORD", raising=False)
+
+    django.setup_test_db(verbosity=0)
+
+    assert connection.settings_dict["USER"] == main_user
+    assert _fetchall(connection, "SELECT USER FROM DUAL") == [(main_user.upper(),)]
+    with django.test_db(connection):
+        assert _fetchall(connection, "SELECT USER FROM DUAL") == [
+            (f"TEST_{main_user}".upper(),)
+        ]
+        assert _fetchall(connection, "SELECT COUNT(*) FROM django_migrations") != [(0,)]
+
+
+def test_dump_names_every_unsupported_object(connection, cursor, tmp_path):
+    _execute(
+        cursor,
+        "CREATE TABLE t (id NUMBER PRIMARY KEY)",
+        "CREATE MATERIALIZED VIEW b_mv AS SELECT id FROM t",
+        "CREATE MATERIALIZED VIEW a_mv AS SELECT id FROM t",
+    )
+
+    with pytest.raises(
+        NotImplementedError,
+        match=re.escape(
+            "Can't dump Oracle objects: MATERIALIZED VIEW A_MV, MATERIALIZED VIEW B_MV."
+        ),
+    ):
+        oracle.dump(connection, tmp_path / "dump")
+
+
+def test_fetch_ddl(connection, cursor):
+    _execute(
+        cursor,
+        "CREATE TABLE b (id NUMBER)",
+        "CREATE TABLE a (id NUMBER, name NVARCHAR2(5))",
+        "CREATE SEQUENCE not_a_table",
+    )
+
+    statements = oracle._fetch_ddl(cursor, connection.Database, "TABLE", oracle.TABLES)
+
+    assert all(list(statement) == ["sql"] for statement in statements)
+    ddl = sorted(statement["sql"] for statement in statements)
+    # With no schema, for another user to run them.
+    assert [sql[:18] for sql in ddl] == ['CREATE TABLE "A" (', 'CREATE TABLE "B" (']
+    for sql in ddl:
+        # A statement for a cursor: nothing after it.
+        assert sql == sql.strip().rstrip(";/")
+        assert "\0" not in sql
+        assert "TABLESPACE" not in sql
+
+
+def test_fetch_ddl_of_a_type_with_no_object(connection, cursor):
+    synonyms = oracle._fetch_ddl(
+        cursor, connection.Database, "SYNONYM", oracle.SYNONYMS
+    )
+
+    assert synonyms == []
+
+
+class Statements:
+    """A cursor that keeps the statements that it runs."""
+
+    def __init__(self, cursor):
+        self.statements = []
+        self.cursor = cursor
+        self.fetchone = cursor.fetchone
+        self.fetchall = cursor.fetchall
+
+    def execute(self, statement):
+        self.statements.append(statement)
+        self.cursor.execute(statement)
+
+
+def test_settle_identities(cursor):
+    _execute(
+        cursor,
+        "CREATE TABLE unused (id NUMBER GENERATED BY DEFAULT AS IDENTITY, n NUMBER)",
+        """
+        CREATE TABLE used (
+            id NUMBER GENERATED ALWAYS AS IDENTITY (START WITH 10 INCREMENT BY 3),
+            n NUMBER
+        )
+        """,
+        """
+        CREATE TABLE on_null (
+            id NUMBER GENERATED BY DEFAULT ON NULL AS IDENTITY,
+            n NUMBER
+        )
+        """,
+        # These two were not used either, and what Oracle stores of them
+        # doesn't tell it.
+        """
+        CREATE TABLE down (
+            id NUMBER GENERATED BY DEFAULT AS IDENTITY (START WITH -1 INCREMENT BY -1),
+            n NUMBER
+        )
+        """,
+        """
+        CREATE TABLE around (
+            id NUMBER GENERATED BY DEFAULT AS IDENTITY (MAXVALUE 3 CYCLE CACHE 2),
+            n NUMBER
+        )
+        """,
+        # This one was used, and what Oracle stores of it is where an identity
+        # that counts up starts: its lowest value.
+        """
+        CREATE TABLE low (
+            id NUMBER GENERATED BY DEFAULT AS IDENTITY
+                (START WITH 5 INCREMENT BY -1 MINVALUE 1 MAXVALUE 5 CACHE 4),
+            n NUMBER
+        )
+        """,
+        "CREATE VIEW used_ids AS SELECT id FROM used",
+        "INSERT INTO used (n) VALUES (1)",
+        "INSERT INTO used (n) VALUES (2)",
+        "INSERT INTO on_null (n) VALUES (1)",
+        "INSERT INTO low (n) VALUES (1)",
+    )
+    statements = Statements(cursor)
+
+    identity_columns = oracle._settle_identities(statements)
+
+    assert identity_columns == {
+        "AROUND": [("ID", "BY DEFAULT", "NO", 1)],
+        "DOWN": [("ID", "BY DEFAULT", "NO", -1)],
+        "LOW": [("ID", "BY DEFAULT", "NO", 4)],
+        "ON_NULL": [("ID", "BY DEFAULT", "YES", 2)],
+        "UNUSED": [("ID", "BY DEFAULT", "NO", 1)],
+        "USED": [("ID", "ALWAYS", "NO", 16)],
+    }
+    # An identity that was never used needs nothing, as in most tables of a
+    # migrated database: no statement for UNUSED. The others give their next
+    # value, and then restart at it.
+    next_value = 'SELECT "ISEQ$$".NEXTVAL FROM DUAL'
+    identity = "GENERATED BY DEFAULT AS IDENTITY"
+    assert [
+        # Oracle names the sequence of an identity with a number.
+        re.sub(r"ISEQ\$\$_\d+", "ISEQ$$", sql)
+        for sql in statements.statements
+    ] == [
+        oracle.IDENTITY_COLUMNS,
+        next_value,
+        next_value,
+        next_value,
+        next_value,
+        next_value,
+        f'ALTER TABLE "AROUND" MODIFY ("ID" {identity} (START WITH 1))',
+        f'ALTER TABLE "DOWN" MODIFY ("ID" {identity} (START WITH -1))',
+        f'ALTER TABLE "LOW" MODIFY ("ID" {identity} (START WITH 4))',
+        (
+            'ALTER TABLE "ON_NULL" MODIFY '
+            '("ID" GENERATED BY DEFAULT ON NULL AS IDENTITY (START WITH 2))'
+        ),
+        'ALTER TABLE "USED" MODIFY ("ID" GENERATED ALWAYS AS IDENTITY (START WITH 16))',
+        oracle.COMPILE_SCHEMA,
+    ]
+    # The database continues at the values that the dump has.
+    _execute(
+        cursor,
+        "INSERT INTO around (n) VALUES (9)",
+        "INSERT INTO down (n) VALUES (9)",
+        "INSERT INTO low (n) VALUES (9)",
+        "INSERT INTO on_null (id, n) VALUES (NULL, 9)",
+        "INSERT INTO unused (n) VALUES (9)",
+        "INSERT INTO used (n) VALUES (9)",
+    )
+    assert _query(
+        cursor,
+        """
+        SELECT 'around', id FROM around WHERE n = 9
+        UNION ALL SELECT 'down', id FROM down WHERE n = 9
+        UNION ALL SELECT 'low', id FROM low WHERE n = 9
+        UNION ALL SELECT 'on_null', id FROM on_null WHERE n = 9
+        UNION ALL SELECT 'unused', id FROM unused WHERE n = 9
+        UNION ALL SELECT 'used', id FROM used WHERE n = 9
+        """,
+    ) == [
+        ("around", 1),
+        ("down", -1),
+        ("low", 4),
+        ("on_null", 2),
+        ("unused", 1),
+        ("used", 16),
+    ]
+    # And the view of a table that changed is valid.
+    invalid = "SELECT object_name FROM user_objects WHERE status <> 'VALID'"
+    assert _query(cursor, invalid) == []
+
+
+def test_settle_identities_that_were_never_used(cursor):
+    _execute(
+        cursor,
+        "CREATE TABLE unused (id NUMBER GENERATED BY DEFAULT AS IDENTITY, n NUMBER)",
+    )
+    statements = Statements(cursor)
+
+    identity_columns = oracle._settle_identities(statements)
+
+    assert identity_columns == {"UNUSED": [("ID", "BY DEFAULT", "NO", 1)]}
+    # Nothing changed: nothing to compile.
+    assert statements.statements == [oracle.IDENTITY_COLUMNS]
+
+
+def test_dump_comments(cursor):
+    _execute(
+        cursor,
+        "CREATE TABLE b_table (id NUMBER, name NVARCHAR2(5), plain NUMBER)",
+        "CREATE VIEW a_view AS SELECT id, name FROM b_table",
+        "CREATE TABLE dropped (id NUMBER)",
+        "COMMENT ON TABLE b_table IS 'it''s a table'",
+        "COMMENT ON TABLE a_view IS 'a view'",
+        "COMMENT ON COLUMN b_table.name IS 'the name'",
+        "COMMENT ON COLUMN b_table.id IS 'it''s the id'",
+        "COMMENT ON COLUMN a_view.id IS 'of the view'",
+        "COMMENT ON TABLE dropped IS 'in the recycle bin'",
+        "COMMENT ON COLUMN dropped.id IS 'in the recycle bin'",
+        "DROP TABLE dropped",
+    )
+
+    comments = list(oracle._dump_comments(cursor))
+
+    assert comments == [
+        {"sql": """COMMENT ON TABLE "A_VIEW" IS 'a view'"""},
+        {"sql": """COMMENT ON TABLE "B_TABLE" IS 'it''s a table'"""},
+        {"sql": """COMMENT ON COLUMN "A_VIEW"."ID" IS 'of the view'"""},
+        {"sql": """COMMENT ON COLUMN "B_TABLE"."ID" IS 'it''s the id'"""},
+        {"sql": """COMMENT ON COLUMN "B_TABLE"."NAME" IS 'the name'"""},
+    ]
+    # Statements that Oracle takes.
+    _execute(cursor, *(comment["sql"] for comment in comments))
+
+
+def test_dump_rows_of_each_kind(connection, cursor):
+    _execute(
+        cursor,
+        """
+        CREATE TABLE kinds (
+            id NUMBER PRIMARY KEY,
+            n NUMBER(10, 3),
+            name NVARCHAR2(20),
+            born DATE,
+            hash RAW(4),
+            photo BLOB,
+            bio CLOB,
+            score BINARY_DOUBLE
+        )
+        """,
+        """
+        INSERT INTO kinds VALUES (
+            2, 7, 'two', DATE '1999-12-31', HEXTORAW('00FF'), HEXTORAW('0001'),
+            'long text', 0.5
+        )
+        """,
+        "INSERT INTO kinds (id) VALUES (3)",
+        "INSERT INTO kinds (id, n, name) VALUES (1, -1.5, '42')",
+    )
+    columns = [
+        ("ID", "NUMBER"),
+        ("N", "NUMBER"),
+        ("NAME", "NVARCHAR2"),
+        ("BORN", "DATE"),
+        ("HASH", "RAW"),
+        ("PHOTO", "BLOB"),
+        ("BIO", "CLOB"),
+        ("SCORE", "BINARY_DOUBLE"),
+    ]
+    before = _query(cursor, "SELECT * FROM kinds ORDER BY id")
+
+    statements = list(oracle._dump_rows(cursor, "KINDS", columns, ["ID"], []))
+
+    assert statements == [
+        {
+            "sql": (
+                'INSERT INTO "KINDS" '
+                '("ID", "N", "NAME", "BORN", "HASH", "PHOTO", "BIO", "SCORE") '
+                "VALUES (:1, :2, :3, TO_DATE(:4, 'SYYYY-MM-DD HH24:MI:SS'), "
+                ":5, :6, :7, :8)"
+            ),
+            "binds": [
+                "number",
+                "number",
+                "text",
+                "date",
+                "raw",
+                "blob",
+                "clob",
+                "float",
+            ],
+            "rows": [
+                [1, "-1.5", "42", None, None, None, None, None],
+                [2, 7, "two", " 1999-12-31 00:00:00", "00ff", "0001", "long text", 0.5],
+                [3, None, None, None, None, None, None, None],
+            ],
+        }
+    ]
+    cursor.execute("DELETE FROM kinds")
+    _load(connection, statements)
+    assert _query(cursor, "SELECT * FROM kinds ORDER BY id") == before
+
+
+def test_dump_rows_in_the_order_of_the_primary_key(cursor, monkeypatch):
+    monkeypatch.setattr(oracle, "BATCH_SIZE", 2)
+    _execute(
+        cursor,
+        # A column that is not in the index, for Oracle to read the table.
+        "CREATE TABLE pairs (a NUMBER, b NUMBER, c NUMBER, PRIMARY KEY (a, b))",
+        "INSERT INTO pairs VALUES (2, 1, 0)",
+        "INSERT INTO pairs VALUES (1, 2, 0)",
+        "INSERT INTO pairs VALUES (3, 1, 0)",
+        "INSERT INTO pairs VALUES (1, 1, 0)",
+        "INSERT INTO pairs VALUES (2, 2, 0)",
+    )
+    columns = [("A", "NUMBER"), ("B", "NUMBER"), ("C", "NUMBER")]
+
+    statements = list(oracle._dump_rows(cursor, "PAIRS", columns, ["A", "B"], []))
+
+    # As many rows at a time as the cursor reads, to keep few in memory.
+    assert [statement["rows"] for statement in statements] == [
+        [[1, 1, 0], [1, 2, 0]],
+        [[2, 1, 0], [2, 2, 0]],
+        [[3, 1, 0]],
+    ]
+
+
+def test_dump_rows_with_empty_lobs(connection, cursor):
+    """An empty LOB is not a null, and python-oracledb binds it as one."""
+    _execute(
+        cursor,
+        "CREATE TABLE lobs (bio CLOB, id NUMBER PRIMARY KEY, photo BLOB, notes NCLOB)",
+        "INSERT INTO lobs VALUES ('bio', 1, HEXTORAW('00'), 'notes')",
+        "INSERT INTO lobs VALUES (EMPTY_CLOB(), 2, NULL, EMPTY_CLOB())",
+        "INSERT INTO lobs VALUES (NULL, 3, EMPTY_BLOB(), NULL)",
+        "INSERT INTO lobs VALUES (EMPTY_CLOB(), 4, EMPTY_BLOB(), 'notes')",
+        "INSERT INTO lobs VALUES (EMPTY_CLOB(), 5, NULL, EMPTY_CLOB())",
+    )
+    columns = [("BIO", "CLOB"), ("ID", "NUMBER"), ("PHOTO", "BLOB"), ("NOTES", "NCLOB")]
+    lengths = """
+        SELECT id, DBMS_LOB.GETLENGTH(bio), DBMS_LOB.GETLENGTH(photo),
+               DBMS_LOB.GETLENGTH(notes)
+        FROM lobs ORDER BY id
+    """
+    before = _query(cursor, lengths)
+    assert before == [
+        (1, 3, 1, 5),
+        (2, 0, None, 0),
+        (3, None, 0, None),
+        (4, 0, 0, 5),
+        (5, 0, None, 0),
+    ]
+
+    statements = list(oracle._dump_rows(cursor, "LOBS", columns, ["ID"], []))
+
+    # The rows with the same empty LOBs go in one statement.
+    assert [[row[1] for row in statement["rows"]] for statement in statements] == [
+        [1],
+        [2, 5],
+        [3],
+        [4],
+    ]
+    cursor.execute("DELETE FROM lobs")
+    _load(connection, statements)
+    assert _query(cursor, lengths) == before
+
+
+def test_dump_rows_of_a_table_with_an_identity(connection, cursor):
+    _execute(
+        cursor,
+        "CREATE TABLE made (id NUMBER GENERATED ALWAYS AS IDENTITY, n NUMBER)",
+        """
+        CREATE TABLE on_null (
+            id NUMBER GENERATED BY DEFAULT ON NULL AS IDENTITY,
+            n NUMBER
+        )
+        """,
+        "INSERT INTO made (n) VALUES (1)",
+        "INSERT INTO on_null (n) VALUES (1)",
+    )
+    columns = [("ID", "NUMBER"), ("N", "NUMBER")]
+
+    always = list(
+        oracle._dump_rows(cursor, "MADE", columns, [], [("ID", "ALWAYS", "NO", 7)])
+    )
+    on_null = list(
+        oracle._dump_rows(
+            cursor, "ON_NULL", columns, [], [("ID", "BY DEFAULT", "YES", 5)]
+        )
+    )
+
+    assert [statement["sql"] for statement in always] == [
+        # To load the ids of the rows, which an identity like this makes itself.
+        'ALTER TABLE "MADE" MODIFY ("ID" GENERATED BY DEFAULT AS IDENTITY)',
+        'INSERT INTO "MADE" ("ID", "N") VALUES (:1, :2)',
+        'ALTER TABLE "MADE" MODIFY ("ID" GENERATED ALWAYS AS IDENTITY (START WITH 7))',
+    ]
+    assert [statement["sql"] for statement in on_null] == [
+        'INSERT INTO "ON_NULL" ("ID", "N") VALUES (:1, :2)',
+        (
+            'ALTER TABLE "ON_NULL" MODIFY '
+            '("ID" GENERATED BY DEFAULT ON NULL AS IDENTITY (START WITH 5))'
+        ),
+    ]
+
+    _execute(cursor, "DELETE FROM made", "DELETE FROM on_null")
+    _load(connection, [*always, *on_null])
+    _execute(
+        cursor,
+        "INSERT INTO made (n) VALUES (2)",
+        "INSERT INTO on_null (id, n) VALUES (NULL, 2)",
+    )
+    assert _query(cursor, "SELECT id, n FROM made ORDER BY n") == [(1, 1), (7, 2)]
+    assert _query(cursor, "SELECT id, n FROM on_null ORDER BY n") == [(1, 1), (5, 2)]
+    # It makes the ids itself again.
+    with pytest.raises(connection.Database.DatabaseError, match="ORA-32795"):
+        cursor.execute("INSERT INTO made (id, n) VALUES (99, 3)")
+
+
+def test_dump_rows_of_a_table_with_no_rows(cursor):
+    """Nothing to load, and its identity starts where the table says."""
+    cursor.execute("CREATE TABLE empty (id NUMBER GENERATED ALWAYS AS IDENTITY)")
+
+    statements = oracle._dump_rows(
+        cursor, "EMPTY", [("ID", "NUMBER")], ["ID"], [("ID", "ALWAYS", "NO", 3)]
+    )
+
+    assert list(statements) == []
+
+
+OBJECTS = [
+    "CREATE SEQUENCE counter START WITH 5",
+    "CREATE TABLE keyless (name NVARCHAR2(20))",
+    """
+    CREATE TABLE owner (
+        id NUMBER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        name NVARCHAR2(20)
+    )
+    """,
+    # A column that is not in the index, for Oracle to read the table.
+    """
+    CREATE TABLE item (
+        code NUMBER,
+        part NUMBER,
+        owner_id NUMBER NOT NULL REFERENCES owner,
+        note NVARCHAR2(20),
+        PRIMARY KEY (code, part)
+    )
+    """,
+    "CREATE INDEX item_note ON item (note)",
+    """
+    CREATE TRIGGER lower_note BEFORE INSERT ON item FOR EACH ROW
+    BEGIN
+        :NEW.note := LOWER(:NEW.note);
+    END;
+    """,
+    # In partitions, and each partition in two: the table, its index and its text.
+    # With names: a dump gives a name to what Oracle named, and it is the same
+    # name, but then Oracle doesn't say that it was generated.
+    """
+    CREATE TABLE event (id NUMBER, day NUMBER, text CLOB)
+    PARTITION BY RANGE (day) SUBPARTITION BY HASH (id) (
+        PARTITION early VALUES LESS THAN (10)
+            (SUBPARTITION early_a, SUBPARTITION early_b),
+        PARTITION late VALUES LESS THAN (MAXVALUE)
+            (SUBPARTITION late_a, SUBPARTITION late_b)
+    )
+    """,
+    "CREATE INDEX event_day ON event (day) LOCAL",
+    "CREATE SYNONYM things FOR item",
+    """
+    CREATE TYPE pair AS OBJECT (
+        a NUMBER,
+        b NUMBER,
+        MEMBER FUNCTION total RETURN NUMBER
+    )
+    """,
+    """
+    CREATE TYPE BODY pair AS
+        MEMBER FUNCTION total RETURN NUMBER IS
+        BEGIN
+            RETURN a + b;
+        END;
+    END;
+    """,
+    """
+    CREATE PACKAGE notes_api AS
+        FUNCTION longest RETURN NUMBER;
+    END;
+    """,
+    """
+    CREATE PACKAGE BODY notes_api AS
+        FUNCTION longest RETURN NUMBER IS
+            longest_note NUMBER;
+        BEGIN
+            SELECT MAX(LENGTH(note)) INTO longest_note FROM item;
+            RETURN longest_note;
+        END;
+    END;
+    """,
+    # Each one uses what is created after it.
+    """
+    CREATE PROCEDURE add_note(text NVARCHAR2) IS
+    BEGIN
+        INSERT INTO item VALUES (count_notes + 1, 1, 1, text);
+    END;
+    """,
+    """
+    CREATE FUNCTION count_notes RETURN NUMBER IS
+        notes NUMBER;
+    BEGIN
+        SELECT COUNT(*) INTO notes FROM notes;
+        RETURN notes;
+    END;
+    """,
+    "CREATE VIEW notes AS SELECT note FROM item",
+    "COMMENT ON TABLE owner IS 'who has it'",
+    "INSERT INTO keyless VALUES ('one')",
+    "INSERT INTO owner (name) VALUES ('a')",
+    "INSERT INTO owner (name) VALUES ('b')",
+    "INSERT INTO item VALUES (2, 1, 2, 'c')",
+    "INSERT INTO item VALUES (1, 2, 1, 'b')",
+    "INSERT INTO item VALUES (1, 1, 1, 'a')",
+    "INSERT INTO event VALUES (1, 5, 'before')",
+    "INSERT INTO event VALUES (2, 15, 'after')",
+    "SELECT counter.NEXTVAL FROM DUAL",
+    "SELECT counter.NEXTVAL FROM DUAL",
+]
+
+# What a dump keeps, without the names that Oracle gives to what has none.
+STATE = [
+    """
+    SELECT object_type, object_name, subobject_name, status FROM user_objects
+    WHERE generated = 'N' ORDER BY object_type, object_name, subobject_name
+    """,
+    """
+    SELECT table_name, constraint_type, status, COUNT(*) FROM user_constraints
+    GROUP BY table_name, constraint_type, status
+    ORDER BY table_name, constraint_type
+    """,
+    "SELECT table_name, comments FROM user_tab_comments ORDER BY table_name",
+    # With what Oracle names: the parts of a partition, the text of a table.
+    """
+    SELECT object_type, COUNT(*) FROM user_objects
+    GROUP BY object_type ORDER BY object_type
+    """,
+    "SELECT id, day, TO_CHAR(text) FROM event ORDER BY id",
+    "SELECT id FROM event PARTITION (late)",
+    "SELECT * FROM keyless",
+    "SELECT * FROM owner ORDER BY id",
+    "SELECT * FROM things ORDER BY code, part",
+    "SELECT count_notes FROM DUAL",
+    "SELECT pair(1, 2).total() FROM DUAL",
+    "SELECT notes_api.longest FROM DUAL",
+]
+
+
+def _create_test_db_for_every_type(connection):
+    django.create_test_db(connection, verbosity=0)
+    with connection.cursor() as cursor:
+        # Django doesn't give these to the test user.
+        user = connection.creation._test_database_user()
+        cursor.execute(f"GRANT CREATE SYNONYM, CREATE TYPE TO {user}")
+
+
+def test_load_compiles_a_schema_with_no_trigger(tmp_path):
+    """A dump ends with the compile for what Oracle compiles, or for a trigger.
+
+    The schema with an object of each type has both. This one has no trigger,
+    and a function that a load creates before the view that it reads: the
+    function is invalid until something compiles it.
+    """
+    connection = connections["default"]
+    storage = FileSystemStorage(tmp_path)
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            _execute(
+                cursor,
+                "CREATE TABLE item (id NUMBER)",
+                "CREATE VIEW items AS SELECT id FROM item",
+                """
+                CREATE FUNCTION count_items RETURN NUMBER IS
+                    items_found NUMBER;
+                BEGIN
+                    SELECT COUNT(*) INTO items_found FROM items;
+                    RETURN items_found;
+                END;
+                """,
+            )
+        django.dump(connection, "dump", storage, verbosity=0)
+
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        django.load(connection, "dump", storage, verbosity=0)
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            objects = (
+                "SELECT object_name, status FROM user_objects ORDER BY object_name"
+            )
+            assert _query(cursor, objects) == [
+                ("COUNT_ITEMS", "VALID"),
+                ("ITEM", "VALID"),
+                ("ITEMS", "VALID"),
+            ]
+
+
+def test_dump_and_load_objects_of_each_type(tmp_path):
+    connection = connections["default"]
+    storage = FileSystemStorage(tmp_path)
+    _create_test_db_for_every_type(connection)
+    with django.test_db(connection):
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            _execute(cursor, *OBJECTS, oracle.COMPILE_SCHEMA)
+            before = [_query(cursor, query) for query in STATE]
+            # An object of each type that a dump has.
+            types = {object_type for object_type, _ in _query(cursor, oracle.OBJECTS)}
+            assert types == oracle.SUPPORTED_OBJECT_TYPES
+        connection.connection.commit()
+        django.dump(connection, "dump", storage, verbosity=0)
+
+    statements = [
+        json.loads(line) for line in (tmp_path / "dump").read_text().splitlines()
+    ]
+    (items,) = [
+        statement["rows"]
+        for statement in statements
+        if statement["sql"].startswith('INSERT INTO "ITEM"')
+    ]
+    # In the order of the primary key, for the next dump to be the same file.
+    assert items == [[1, 1, 1, "a"], [1, 2, 1, "b"], [2, 1, 2, "c"]]
+
+    _create_test_db_for_every_type(connection)
+    with django.test_db(connection):
+        django.load(connection, "dump", storage, verbosity=0)
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            # The objects are valid with no query to compile them first.
+            after = [_query(cursor, query) for query in STATE]
+            assert after == before
+            assert {status for *_, status in after[0]} == {"VALID"}
+
+            # A sequence never gives a value again.
+            ((counter,),) = _query(cursor, "SELECT counter.NEXTVAL FROM DUAL")
+            assert counter > 6
+            # The trigger writes it in lower case.
+            cursor.callproc("add_note", ["D"])
+            assert _query(cursor, "SELECT * FROM item WHERE note = 'd'") == [
+                (4, 1, 1, "d")
+            ]
+            cursor.execute("INSERT INTO owner (name) VALUES ('c')")
+            assert _query(cursor, "SELECT id FROM owner WHERE name = 'c'") == [(3,)]
+            with pytest.raises(connection.Database.DatabaseError, match="ORA-02291"):
+                cursor.execute("INSERT INTO item VALUES (9, 9, 99, 'no owner')")

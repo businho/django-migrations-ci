@@ -57,7 +57,8 @@ counts. Some of what it doesn't see:
   `conftest.py` it lists each new import.
 * A hook in the pytest plugin of the package itself.
 * Code that mutmut skips with no comment on its line: a function with a decorator, a new
-  line in a block that was already skipped, `backends/oracle.py`.
+  line in a block that was already skipped, a constant of a module, such as a query of the
+  Oracle backend.
 * Whether the reason you give is a good one.
 
 CI runs the script that `main` has, called as the workflow of the pull request says. A pull
@@ -71,7 +72,9 @@ so in its text, for the maintainer to merge it knowing why.
   command as the test environments, after the last change: it counts what they left, also
   from a run before the change.
 * `tox -e mutation` changes the code a piece at a time and fails when no test notices a
-  change. A line that only runs is not enough: a test has to check what it does.
+  change. A line that only runs is not enough: a test has to check what it does. On Oracle
+  only the tests of `tests/test_oracle*.py` count for it, so code that only runs on Oracle
+  has its test there.
 * Both run in CI on every pull request.
 
 ## 4. Someone without your context reads the change
@@ -106,7 +109,10 @@ tox -e lint,mypy
 tox -e py314-djlatest-sqlite
 # The four databases, and then the coverage of all of them.
 tox -e py314-djlatest-sqlite,py314-djlatest-postgresql,py314-djlatest-mysql,py314-djlatest-oracle,coverage
+# On the four databases, one after the other. CI runs it in five parts.
 tox -e mutation
+tox -e mutation -- sqlite
+tox -e mutation -- --part 2/5
 # What the text of the pull request has to name, and then whether a text in a
 # file names it. It needs coverage, which the tests install.
 python tests/pull_request.py
