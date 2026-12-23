@@ -233,6 +233,15 @@ def test_changed_tells_of_another_change(replace, by, others):
     assert _changed(replace, by) == ([], others)
 
 
+def test_changed_tells_of_a_statement_once():
+    old = "from os import path, sep\n" + TEST_MODULE
+
+    assert pull_request.changed(old, TEST_MODULE) == (
+        [],
+        ["no more line 1: from os import path, sep"],
+    )
+
+
 def test_changed_names_every_function_of_a_class_that_is_gone():
     assert _changed("class TestGroup", "class TestOther") == (
         ["TestGroup.test_two"],
@@ -362,6 +371,12 @@ def test_sections():
         A block
         ~~~
 
+        ## Notes
+
+        A section that is not asked for, with a stray ` in a paragraph.
+
+        And another ` in the next one: not a span.
+
         ## Checked and not checked
 
         <!-- A comment that never ends hides the rest.
@@ -378,8 +393,11 @@ def test_sections():
         "A new session, with one\nspan and  another ` one .\n\n### Findings\n\nNone."
     )
     block = "## Not a title\n<!-- Not a comment\n"
+    stray = "A section that is not asked for, with a stray ` in a paragraph."
+    stray += "\n\nAnd another ` in the next one: not a span."
     assert pull_request.sections(body) == {
         "review": (review, ["one\nspan", " another ` one "]),
+        "notes": (stray, []),
         # Nothing that a reader sees.
         "existing tests and checks changed": ("", []),
         "what changes": (
