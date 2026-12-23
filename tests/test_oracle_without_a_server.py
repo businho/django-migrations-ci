@@ -302,6 +302,34 @@ def test_load_a_row_with_a_value_for_no_column():
     assert all(call[0] != "executemany" for call in connection.calls)
 
 
+class DataCursor:
+    """The cursor that reads the rows of a table, some at a time."""
+
+    def __init__(self, *batches):
+        self.batches = list(batches)
+
+    def execute(self, sql):
+        pass
+
+    def fetchmany(self):
+        return self.batches.pop(0) if self.batches else []
+
+
+def test_dump_rows_with_a_value_for_no_column():
+    """A row that is not what the query asked for stops the dump."""
+    # A number comes as text, which keeps all its digits.
+    data_cursor = DataCursor([("1", "one"), ("2", "two", "a value for no column")])
+    connection = SimpleNamespace(cursor=lambda: contextlib.nullcontext(data_cursor))
+    columns = [("ID", "NUMBER"), ("NAME", "NVARCHAR2")]
+
+    statements = oracle._dump_rows(
+        SimpleNamespace(connection=connection), "T", columns, ["ID"], []
+    )
+
+    with pytest.raises(ValueError, match="zip"):
+        list(statements)
+
+
 def test_dump_writes_a_line_for_each_statement(mocker, tmp_path):
     statements = [
         {"sql": "CREATE TABLE ção (c CLOB)"},
@@ -394,7 +422,8 @@ def test_restore_user_keeps_the_password_that_django_made(connection, test_setti
     assert connection.closed == 1
 
 
-def test_restore_user_keeps_the_password_of_the_settings(connection):
+def test_restore_user_with_a_password_in_the_settings(connection):
+    """It is the password that Django used: nothing changes there."""
     for settings_dict in _both_settings(connection):
         settings_dict["TEST"] = {"PASSWORD": "chosen"}
     _switch_to_the_test_user(connection, "chosen")

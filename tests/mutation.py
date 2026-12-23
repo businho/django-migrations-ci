@@ -17,7 +17,9 @@ All of it takes long, so CI runs a part of the mutants in each of its jobs:
 
     python tests/mutation.py --part 2/5
 
-The exit code is 1 when a mutant is left, and their diffs are printed.
+The exit code is 1 when a mutant is left, and their diffs are printed. It is
+also 1 when a database doesn't answer after its mutants: a test fails for that
+too, and every mutant tried since then looks noticed.
 """
 
 import argparse
@@ -35,6 +37,11 @@ SELECTION = {"oracle": "test_oracle"}
 # doesn't start (suspicious), as with a wrong name in an option of the plugin.
 NOTICED = {"killed", "timeout", "suspicious"}
 MOST_PARTS = 10
+# A test that every database runs and that creates its test database.
+ANSWERS = (
+    "tests/test_django.py"
+    "::test_create_test_db_replaces_the_database_when_not_told_to_keep_it"
+)
 
 
 def mutmut(*args, database=None, **kwargs):
@@ -45,6 +52,14 @@ def mutmut(*args, database=None, **kwargs):
         env["PYTEST_ADDOPTS"] = f"-k {SELECTION[database]}"
     command = [sys.executable, "-m", "mutmut", *args]
     return subprocess.run(command, env=env, check=True, **kwargs)
+
+
+def answers(database):
+    """Run a test with no mutant, and return whether it passes."""
+    env = dict(os.environ, DATABASES_MODULE=database)
+    options = ["--no-cov", "-p", "no:cacheprovider", "-q"]
+    command = [sys.executable, "-m", "pytest", ANSWERS, *options]
+    return subprocess.run(command, env=env, check=False).returncode == 0
 
 
 def mutants_left(digits):
@@ -62,8 +77,8 @@ def part(value):
     """Return the last digits of the numbers of the mutants of a part.
 
     The mutants of a function are numbered from 1, and the name of a mutant
-    ends with its number: each part has some mutants of every function. Of 2,
-    5 or 10 parts, each one has as many digits as the others.
+    ends with its number: the mutants of a function go to different parts. Of
+    2, 5 or 10 parts, each one has as many digits as the others.
     """
     try:
         number, parts = map(int, value.split("/"))
@@ -98,6 +113,9 @@ def main(argv):
         (MUTANTS / "mutmut-stats.json").unlink(missing_ok=True)
         # One at a time: the tests share a database and files.
         mutmut("run", "--max-children", "1", *names, database=database)
+        if not answers(database):
+            print(f"\nA test fails on {database} with no mutant, after its mutants.")
+            return 1
         left = mutants_left(args.digits)
         names = list(left)
         if not left:

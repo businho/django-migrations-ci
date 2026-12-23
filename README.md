@@ -263,7 +263,8 @@ context of the author reads the change. CI checks what a machine can check:
 
 `tox -e mutation` checks the tests themselves. [mutmut](https://github.com/boxed/mutmut)
 changes the code of the package, a piece at a time, and each change has to make a test fail.
-A change that no test notices is printed at the end, and the run fails.
+A change that no test notices is printed at the end, and the run fails. It also fails when
+a database doesn't answer after its changes, because a test fails for that too.
 
 It runs the tests on sqlite, PostgreSQL, MySQL and Oracle, one after the other: each
 database only tries the changes that the ones before didn't notice. On Oracle, where a test
@@ -288,6 +289,7 @@ What it doesn't cover yet:
 
 * Functions with a decorator, such as a context manager: mutmut doesn't change them.
 * The constants of a module, such as the queries of the Oracle backend: mutmut only changes
-  the code of a function. The tests check what a query finds, not its text.
+  the code of a function. The tests have objects that a query has to find and objects that
+  it has to leave out, but not for each of its conditions.
 * The pytest plugin when it runs in another process: only the tests that call it in the
   process of the test count.

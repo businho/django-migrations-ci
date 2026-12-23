@@ -199,7 +199,7 @@ jobs:
     # Changes the code a piece at a time and checks that a test fails for each
     # change: it finds the code that the tests run without checking. On every
     # pull request, so that new code without such a test fails there.
-    name: mutation (${{ matrix.part }}/5)
+    name: mutation (${{ matrix.part }})
     runs-on: ubuntu-latest
     timeout-minutes: 120
     strategy:
@@ -207,7 +207,7 @@ jobs:
       matrix:
         # A part of the changes in each job: all of them take long, most of
         # the time on Oracle.
-        part: [1, 2, 3, 4, 5]
+        part: ["1/5", "2/5", "3/5", "4/5", "5/5"]
     services: *services
 
     steps:
@@ -219,7 +219,7 @@ jobs:
         python-version: "3.14"
     - name: Test the tests
       env:
-        PART: ${{ matrix.part }}/5
+        PART: ${{ matrix.part }}
       run: |
         sudo apt install -y mysql-client
         python -m pip install tox

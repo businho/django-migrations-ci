@@ -255,7 +255,7 @@ def dump(connection, output_file):
         f.writelines(
             # JSON in ASCII: the same bytes in the encoding of any reader.
             json.dumps(entry).encode() + b"\n"
-            # Database is python-oracledb, or cx_Oracle in Django<5.
+            # Database is python-oracledb.
             for entry in _dump(cursor, connection.Database)
         )
 
@@ -428,7 +428,10 @@ def _dump_rows(cursor, table, columns, primary_key, identity_columns):
             # Rows with empty LOBs are inserted apart, to create the empty LOBs.
             batches = {}
             for row in rows:
-                values = list(map(_encode, kinds, row))
+                # A row is what the query asked for: a value for each column.
+                values = [
+                    _encode(kind, value) for kind, value in zip(kinds, row, strict=True)
+                ]
                 empty_lobs = tuple(
                     position
                     for position, kind in enumerate(kinds, start=1)
