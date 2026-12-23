@@ -744,7 +744,8 @@ def check(base, text_file):
             for number, line in lines:
                 print(f"  {path}:{number}: {line}")
     names = [name for names in functions.values() for name in names]
-    paths = [*tests, *checks, *excluded]
+    # A file can be there for two reasons.
+    paths = list(dict.fromkeys([*tests, *checks, *excluded]))
     if not names and not paths:
         print(
             "No existing test or check changed, and no line was taken out of a check."

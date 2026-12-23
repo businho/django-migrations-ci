@@ -617,8 +617,8 @@ def test_sections_without_what_a_reader_does_not_see():
         "## " + "#" * 60000 + "x",
         "`" * 12000,
         "`" * 10000 + "x" * 20000,
-        "<a " * 20000,
-        "![" * 30000,
+        "<a " * 100000,
+        "![" * 120000,
         '[1]: x "\n' * 8000,
         "~~~\n" * 15000,
         "<!--" * 15000,
@@ -997,7 +997,7 @@ def test_main_asks_for_each_new_import_of_a_conftest(repository, capsys):
     repository.write("tests/fixtures.py", f"import pytest\n\n\n{fixture}")
     repository.write(
         "tests/conftest.py",
-        "import pytest\nfrom tests.fixtures import later\n",
+        "import pytest\nfrom tests.fixtures import later  # noqa: F401\n",
     )
     repository.write(
         "tests/test_bus.py",
@@ -1011,7 +1011,10 @@ def test_main_asks_for_each_new_import_of_a_conftest(repository, capsys):
         "Files of the tests that changed in another way:",
         "  tests/conftest.py",
         "    line 2: from tests.fixtures import later",
+        "New lines that a check leaves out:",
+        "  tests/conftest.py:2: from tests.fixtures import later  # noqa: F401",
     ]
+    assert DOES_NOT_HAVE + "`tests/conftest.py`\n" in output
 
 
 def test_main_asks_for_a_test_of_the_example(repository, capsys):
