@@ -36,30 +36,33 @@ git status --short  # Nothing again.
 * It is the same for what reaches the tests that were there without changing them: a new
   fixture or hook of pytest, a `setup_function`, a `pytestmark`, a `conftest.py`.
 * It is the same for a line taken out of a check, with `# pragma: no cover`,
-  `# pragma: no mutate`, `# noqa` or `# type: ignore`: the comment on the line says why, and
-  the pull request names the file. Write the test or fix the code instead, whenever that
-  is possible.
+  `# pragma: no mutate`, `# noqa` or `# type: ignore`, in the package or in the tests: the
+  comment on the line says why, and the pull request names the file. Write the test or fix
+  the code instead, whenever that is possible.
 * It is the same for the checks themselves: the workflows, `tox.ini` and any other file of
   settings, the settings of pytest, coverage, mutmut, ruff and mypy and the `dev` group in
   `pyproject.toml`, the template of a pull request and this file.
 
 `python tests/pull_request.py` lists what the pull request has to name, also from changes
-that are not committed. Each name goes between backticks in the section "Existing tests and
-checks changed", as the script prints it. CI runs the script with the text of the pull
-request, and fails when a name is missing there, or when the package or the tests changed
-and a section of the template is missing or empty.
+that are not committed. Each name goes between backticks, or in a block of code, in the
+section "Existing tests and checks changed". The lines that the script prints can go there
+as they are. CI runs the script with the text of the pull request, and fails when a name is
+missing there, or when the package or the tests changed and a section of the template is
+missing or empty.
 
 The script is a list for who reads the pull request, not a proof, and the rule is what
 counts. Some of what it doesn't see:
 
-* A new file that the tests import, and a hook in the pytest plugin of the package itself.
+* What a test module imports: a new file, or a fixture of another module. Only for a
+  `conftest.py` it lists each new import.
+* A hook in the pytest plugin of the package itself.
 * Code that mutmut skips with no comment on its line: a function with a decorator, a new
   line in a block that was already skipped, `backends/oracle.py`.
 * Whether the reason you give is a good one.
 
 CI runs the script that `main` has, called as the workflow of the pull request says. A pull
-request that changes how the script is called, or what it needs, fails that check: say so
-in its text, for the maintainer to merge it knowing why.
+request that changes how the script is called, or what it needs, can fail that check: say
+so in its text, for the maintainer to merge it knowing why.
 
 ## 3. Every line runs in a test, and a test notices when it changes
 

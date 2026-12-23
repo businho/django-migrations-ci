@@ -16,6 +16,8 @@ jobs:
     # Dependabot only changes versions, and writes its own text.
     if: github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ubuntu-latest
+    # The text is from whoever opens the pull request, and it takes a second.
+    timeout-minutes: 5
 
     steps:
     - uses: actions/checkout@v7
@@ -38,7 +40,7 @@ jobs:
         # With the script of the base branch when it has one, so that a pull
         # request is not judged by its own copy of the script. This file is
         # the one of the pull request, though: a pull request that changes
-        # how the script is called, or what it needs, fails here.
+        # how the script is called, or what it needs, can fail here.
         if git cat-file -e HEAD^1:tests/pull_request.py 2> /dev/null; then
           git show HEAD^1:tests/pull_request.py > "$RUNNER_TEMP/pull_request.py"
         else

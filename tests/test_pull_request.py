@@ -1,6 +1,7 @@
 import ast
 import os
 import subprocess
+import time
 import unicodedata
 from pathlib import Path
 from textwrap import dedent
@@ -86,6 +87,8 @@ def test_changed_is_nothing_for_the_same_module():
     [
         ('assert bus == "bus"', "assert bus == 'bus'  # The same."),
         ("Tests of a bus.", "Tests of every bus."),
+        ("def test_one(bus):", 'def test_one(bus):\n    "It is a bus."'),
+        ("def test_two(self):", 'def test_two(self):\n        "Two."'),
     ],
 )
 def test_changed_is_nothing_for_formatting_comments_and_docstrings(replace, by):
@@ -113,13 +116,24 @@ def test_changed_is_nothing_for_what_is_new():
         '''
         from pathlib import Path
 
+        if TYPE_CHECKING:
+            from collections.abc import Iterator
+
         OTHER = 4
         NAMES: list = ["a", OTHER]
         """A text that nothing reads."""
+        HERE = Path(__file__).parent
+        PATTERN = re.compile("a")
+        logger = logging.getLogger(__name__)
 
 
         def helper():
             return OTHER
+
+
+        @contextlib.contextmanager
+        def environment():
+            yield
 
 
         class Car:
@@ -129,6 +143,11 @@ def test_changed_is_nothing_for_what_is_new():
         @pytest.mark.usefixtures("bus")
         @mock.patch("tests.fixtures.path")
         def test_three():
+            assert helper() == 4
+
+
+        @mock.patch("tests.fixtures.path")
+        def testing():
             assert helper() == 4
 
 
@@ -148,6 +167,7 @@ def test_changed_is_nothing_for_what_is_new():
     [
         "@pytest.fixture(autouse=True)\ndef car():\n    return 1",
         "@fixture\ndef test_car():\n    return 1",
+        "@pytest.fixture(autouse=True)\ndef test_car():\n    return 1",
         # A fixture under another name, maybe.
         "@each(autouse=True)\ndef car():\n    return 1",
         "def pytest_collection_modifyitems(items):\n    items.clear()",
@@ -173,11 +193,28 @@ def test_changed_names_a_new_function_that_pytest_calls_in_a_class():
 
 
 @pytest.mark.parametrize(
+    "method",
+    [
+        # A name that Python has, which a method doesn't take the place of.
+        "def open(self):\n        return 1",
+        "@property\n    def name(self):\n        return 1",
+        "@functools.cached_property\n    def name(self):\n        return 1",
+    ],
+)
+def test_changed_is_nothing_for_a_new_method_of_a_class(method):
+    assert _changed("class TestGroup:", f"class TestGroup:\n    {method}\n") == (
+        [],
+        [],
+    )
+
+
+@pytest.mark.parametrize(
     "statement",
     [
         "pytestmark = pytest.mark.skip",
         "pytest.skip('Not now.', allow_module_level=True)",
         "django = pytest.importorskip('django')",
+        "HERE = Path(pytest.skip('Not now.', allow_module_level=True))",
         "OTHER = (pytestmark := pytest.mark.skip)",
         "collect_ignore = ['test_bus.py']",
         "LIMIT = 4",
@@ -186,11 +223,15 @@ def test_changed_names_a_new_function_that_pytest_calls_in_a_class():
         "del test_one",
         "class test_one:\n    pass",
         "def LIMIT():\n    pass",
+        "def print():\n    pass",
         "import os as pytest",
         "from os import path as LIMIT",
         "from os import *",
         "print = None",
         "if LIMIT:\n    OTHER = 4",
+        "if LIMIT:\n    import os",
+        "if TYPE_CHECKING:\n    OTHER = 4",
+        "if TYPE_CHECKING:\n    import os\nelse:\n    OTHER = 4",
         "TestGroup.test_two = None",
     ],
 )
@@ -203,14 +244,18 @@ def test_changed_tells_of_a_new_statement_that_reaches_the_tests(statement):
 @pytest.mark.parametrize(
     ("replace", "by", "others"),
     [
-        ("LIMIT = 3", "LIMIT = 4", ["no more line 6: LIMIT = 3", "line 6: LIMIT = 4"]),
-        ("LIMIT = 3\n", "", ["no more line 6: LIMIT = 3"]),
+        (
+            "LIMIT = 3",
+            "LIMIT = 4",
+            ["line 6: LIMIT = 4", "line 6 of the base, gone: LIMIT = 3"],
+        ),
+        ("LIMIT = 3\n", "", ["line 6 of the base, gone: LIMIT = 3"]),
         # A fixture is used without its name in a line.
-        ("import pytest", "import os", ["no more line 4: import pytest"]),
+        ("import pytest", "import os", ["line 4 of the base, gone: import pytest"]),
         (
             "class TestGroup",
             "@pytest.mark.skip\nclass TestGroup",
-            ["line 23: @pytest.mark.skip"],
+            ["line 23: @pytest.mark.skip class TestGroup:"],
         ),
         (
             "class TestGroup",
@@ -220,12 +265,12 @@ def test_changed_tells_of_a_new_statement_that_reaches_the_tests(statement):
         (
             "class TestGroup:",
             "class TestGroup:\n    __test__ = False\n",
-            ["line 23: __test__ = False"],
+            ["line 23, in TestGroup: __test__ = False"],
         ),
         (
             "class TestGroup:",
             "class TestGroup:\n    __unittest_skip__ = True\n",
-            ["line 23: __unittest_skip__ = True"],
+            ["line 23, in TestGroup: __unittest_skip__ = True"],
         ),
     ],
 )
@@ -233,19 +278,69 @@ def test_changed_tells_of_another_change(replace, by, others):
     assert _changed(replace, by) == ([], others)
 
 
-def test_changed_tells_of_a_statement_once():
+def test_changed_tells_of_the_name_of_an_import_that_is_gone():
     old = "from os import path, sep\n" + TEST_MODULE
+    new = "from os import sep\n" + TEST_MODULE
+
+    assert pull_request.changed(old, new) == (
+        [],
+        ["line 1 of the base, gone: from os import path"],
+    )
+
+
+def test_changed_tells_of_every_new_import_when_asked():
+    new = "from tests.fixtures import later, sooner\n" + TEST_MODULE
+
+    # A new test may need it, and an import of a fixture looks the same.
+    assert pull_request.changed(TEST_MODULE, new) == ([], [])
+    assert pull_request.changed(TEST_MODULE, new, every_import=True) == (
+        [],
+        [
+            "line 1: from tests.fixtures import later",
+            "line 1: from tests.fixtures import sooner",
+        ],
+    )
+
+
+def test_changed_tells_of_a_statement_of_a_class_that_is_gone():
+    old = TEST_MODULE.replace("class TestGroup:", "class TestGroup:\n    limit = 3\n")
 
     assert pull_request.changed(old, TEST_MODULE) == (
         [],
-        ["no more line 1: from os import path, sep"],
+        ["line 23 of the base, in TestGroup, gone: limit = 3"],
     )
+
+
+def test_changed_puts_the_statements_in_the_order_of_their_lines():
+    new = TEST_MODULE.replace("LIMIT = 3\n", "").replace(
+        "class TestGroup:",
+        "class TestGroup:\n    __test__ = False\n",
+    )
+    new += "\npytestmark = pytest.mark.skip\n"
+
+    assert pull_request.changed(TEST_MODULE, new) == (
+        [],
+        [
+            "line 22, in TestGroup: __test__ = False",
+            "line 27: pytestmark = pytest.mark.skip",
+            "line 6 of the base, gone: LIMIT = 3",
+        ],
+    )
+
+
+def test_changed_tells_of_the_start_of_a_long_statement():
+    values = ", ".join(["'aaaaaaaa'"] * 20)
+
+    (_, (line,)), start = _appended(f"LIMIT = [{values}]")
+
+    assert len(start) > len(line) == len("line 25: ") + 100
+    assert line == start[: len(line) - 3] + "..."
 
 
 def test_changed_names_every_function_of_a_class_that_is_gone():
     assert _changed("class TestGroup", "class TestOther") == (
         ["TestGroup.test_two"],
-        ["no more line 22: class TestGroup:"],
+        ["line 22 of the base, gone: class TestGroup:"],
     )
 
 
@@ -267,6 +362,10 @@ def test_changed_tells_of_a_module_that_python_cannot_read():
     assert pull_request.changed(latin, latin) == cannot
     latin = b"# -*- coding: latin-1 -*-\n" + latin
     assert pull_request.changed(latin, latin) == ([], [])
+    # More in one statement than Python goes into.
+    deep = "LIMIT = " + " + ".join(["1"] * 5000)
+    assert pull_request.changed(TEST_MODULE, deep) == cannot
+    assert pull_request.reaches_out(f"pytest_plugins = [{deep}]") == []
 
 
 def test_changed_compares_every_function_of_the_same_name():
@@ -289,6 +388,8 @@ def test_reaches_out():
 
         pytest_plugins = ["tests.wheels"]
         pytestmark = pytest.mark.slow
+        collect_ignore = ["test_bus.py"]
+        collect_ignore_glob = ["test_*.py"]
 
 
         @pytest.fixture(autouse=True)
@@ -303,10 +404,31 @@ def test_reaches_out():
 
     # What is for the tests of the module itself doesn't count.
     assert pull_request.reaches_out(source) == [
-        "line 13: def pytest_collection_modifyitems(items):",
         "line 4: pytest_plugins = ['tests.wheels']",
+        "line 6: collect_ignore = ['test_bus.py']",
+        "line 7: collect_ignore_glob = ['test_*.py']",
+        "line 15: def pytest_collection_modifyitems(items):",
     ]
     assert pull_request.reaches_out("def test_one(:") == []
+
+
+@pytest.mark.parametrize(
+    "comment",
+    [
+        "# noqa",
+        "#noqa: E501",
+        "# ruff: noqa",
+        "# flake8: noqa",
+        "# type: ignore[assignment]",
+        "# mypy: ignore-errors",
+        "# fmt: off",
+        "# fmt: skip",
+        "# isort: skip_file",
+    ],
+)
+def test_ignored(comment):
+    assert pull_request.IGNORED.search(comment)
+    assert not pull_request.IGNORED.search(comment.replace("#", "# Not"))
 
 
 def test_settings():
@@ -408,6 +530,109 @@ def test_sections():
     }
 
 
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        # The line ends of a text that was written in a browser.
+        (
+            "## Review\r\n\r\n```\r\ncode\r\n```\r\nText `a`.\r\n\r\n## Notes\rOld\r",
+            {"review": ("code\n\nText a.", ["code\n", "a"]), "notes": ("Old", [])},
+        ),
+        # Not what this script marks the code with.
+        ("## Review\n\n\0000\000 and `real`", {"review": ("0 and real", ["real"])}),
+        (
+            "## Review\n\nFirst.\n\n## Notes\n\n## Review\n\nThen `more`.",
+            {"review": ("First.\n\n\nThen more.", ["more"]), "notes": ("", [])},
+        ),
+        # A block that never ends takes the rest, as a reader sees it.
+        (
+            "## Review\n\n~~~\ncode\n\n## Notes\n",
+            {"review": ("code\n\n## Notes", ["code\n\n## Notes\n"])},
+        ),
+        (
+            (
+                " ## Review\na\n##\tNotes\nb\n## **More**\nc\n   ## Last ## #\nd\n"
+                "    ## Not one\n##Not\n### Not\n"
+            ),
+            {
+                "review": ("a", []),
+                "notes": ("b", []),
+                "more": ("c", []),
+                "last": ("d\n    ## Not one\n##Not\n### Not", []),
+            },
+        ),
+        # Only a line end starts a line.
+        (
+            "## Review\n\nText\u2028## Notes\fmore",
+            {"review": ("Text\u2028## Notes\fmore", [])},
+        ),
+        # In a list and in a quote.
+        (
+            (
+                "## Review\n\n- A list:\n\n      ```\n      one\n\n      two\n"
+                "      ```\n> ```\n> three\n> ```\n"
+            ),
+            {
+                "review": (
+                    "- A list:\n\n      one\n\n      two\n\n> three",
+                    ["      one\n\n      two\n", "> three\n"],
+                ),
+            },
+        ),
+    ],
+)
+def test_sections_of_other_texts(body, expected):
+    assert pull_request.sections(body) == expected
+
+
+def test_sections_without_what_a_reader_does_not_see():
+    body = dedent(
+        """
+        ## Review
+
+        None. <a name="`tox.ini` `test_one`"></a> ![`tox.ini`
+        `test_two`](https://example.com/bus.png)
+
+        [1]: https://example.com
+          "`tox.ini` `test_three`"
+        [2]: https://example.com 'a `test_four`'
+        [3]: <https://example.com> (`test_five`)
+
+        [`setup.cfg`]: a new environment.
+        <details><summary>More</summary>`test_six`</details>
+        Python < 3.12 runs `test_seven`, and > 3.12 doesn't.
+        """,
+    )
+
+    assert pull_request.sections(body)["review"][1] == [
+        "setup.cfg",
+        "test_six",
+        "test_seven",
+    ]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "## " + "#" * 60000 + "x",
+        "`" * 12000,
+        "`" * 10000 + "x" * 20000,
+        "<a " * 20000,
+        "![" * 30000,
+        '[1]: x "\n' * 8000,
+        "~~~\n" * 15000,
+        "<!--" * 15000,
+    ],
+)
+def test_sections_of_a_long_text_without_an_end(text):
+    start = time.perf_counter()
+
+    pull_request.sections(f"## Review\n\n{text}")
+
+    # A moment. Each of the first three took more than eight seconds once.
+    assert time.perf_counter() - start < 3
+
+
 def test_unnamed():
     code = [
         "test_one",
@@ -417,15 +642,38 @@ def test_unnamed():
         "Other.test_five config.option.verbose",
         "tests/conftest.py.old more/tests/test_car.py",
         unicodedata.normalize("NFD", "tests/trém.py"),
+        # As this script prints them, and as pytest does.
+        "  django_migrations_ci/bus.py:9: stops += 1",
+        "  tests/test_tram.py: test_seven, test_eight",
+        "tests/test_tram.py::TestTram::test_nine[sqlite-1].",
+        "test_ten;[test_eleven] setup.cfg:3:1.",
     ]
 
     assert not pull_request.unnamed(
         code,
-        ["test_one", "TestGroup.test_two", "test_six"],
-        ["tests/test_bus.py", "tests/dump/bus.sql", "tox.ini", "tests/trém.py"],
+        [
+            "test_one",
+            "TestGroup.test_two",
+            "test_six",
+            "test_seven",
+            "test_eight",
+            "TestTram.test_nine",
+            "test_ten",
+            "test_eleven",
+        ],
+        [
+            "tests/test_bus.py",
+            "tests/dump/bus.sql",
+            "tox.ini",
+            "tests/trém.py",
+            "django_migrations_ci/bus.py",
+            "tests/test_tram.py",
+            "setup.cfg",
+        ],
     )
     # Not as a part of another name.
     names = ["test_three", "test_four", "test_five", "Group.test_two", "config", "bus"]
+    names += ["sqlite-1", "TestTram"]
     paths = ["tests/conftest.py", "tests/test_car.py", "tests/dump"]
     assert pull_request.unnamed(code, names, paths) == [*names, *paths]
 
@@ -544,6 +792,43 @@ def test_main_without_the_file_of_the_text(repository, capsys):
     assert exit_code == 2
     assert "FileNotFoundError" in capsys.readouterr().out
 
+    # No name of a file is no file.
+    exit_code = pull_request.main("base", "")
+
+    assert exit_code == 0
+    assert "The text of the pull request was not checked" in capsys.readouterr().out
+
+
+def test_main_with_a_text_in_another_encoding(repository, capsys):
+    text_file = repository.path.parent / "text.md"
+    text_file.write_bytes("## Review\n\nNão.\n".encode("latin-1"))
+
+    exit_code = pull_request.main("base", text_file)
+
+    assert exit_code == 2
+    assert "UnicodeDecodeError" in capsys.readouterr().out
+
+
+def test_main_with_the_line_ends_of_a_browser(repository, capsys):
+    repository.write("tox.ini", "[tox]\nenvlist = py313\n")
+    text_file = repository.path.parent / "text.md"
+    text = "## Existing tests and checks changed\n\n```\ntox.ini\n```\n\n## Review\n"
+    text_file.write_bytes(text.replace("\n", "\r\n").encode())
+
+    exit_code = pull_request.main("base", text_file)
+
+    assert exit_code == 0
+    assert NAMES_ALL in capsys.readouterr().out
+
+
+def test_run(repository, capsys):
+    assert pull_request.run(["base", "text.md", "more"]) == 2
+    assert capsys.readouterr().out == "python tests/pull_request.py [BASE [TEXT]]\n"
+
+    assert pull_request.run(["base"]) == 0
+    assert NOTHING in capsys.readouterr().out
+    assert pull_request.run(["base", "no-text.md"]) == 2
+
 
 @pytest.mark.parametrize("change", ["new", "gone", "moved"])
 def test_main_asks_for_the_sections_when_the_package_changes(
@@ -618,13 +903,20 @@ def test_main_asks_for_each_changed_test(repository, capsys):
     assert "car.sql" not in output
     assert DOES_NOT_HAVE + "`TestGroup.test_two`, `tests/dump/bus.sql`\n" in output
 
+    printed = output.split("\n\n")[0]
     text = COMPLETE_TEXT.format(
         changed=(
             "`test_one` has another name, `TestGroup::test_two` asserts less:\n\n"
             "```\n./tests/dump/bus.sql\n```\n"
         ),
     )
-    exit_code, output = repository.check(capsys, text)
+    exit_code, _ = repository.check(capsys, text)
+
+    assert exit_code == 0
+
+    # What the script prints, as it is.
+    text = COMPLETE_TEXT.format(changed=f"```\n{printed}\n```\n")
+    exit_code, _ = repository.check(capsys, text)
 
     assert exit_code == 0
 
@@ -696,6 +988,32 @@ def test_main_asks_for_another_change_of_a_test_module(repository, capsys):
     ) in output
 
 
+def test_main_asks_for_each_new_import_of_a_conftest(repository, capsys):
+    repository.write("tests/conftest.py", "import pytest\n")
+    repository.commit()
+    repository.git("tag", "conftest")
+    # A fixture for every test comes with an import, with no line for a test.
+    fixture = "@pytest.fixture(autouse=True)\ndef later():\n    pytest.skip()\n"
+    repository.write("tests/fixtures.py", f"import pytest\n\n\n{fixture}")
+    repository.write(
+        "tests/conftest.py",
+        "import pytest\nfrom tests.fixtures import later\n",
+    )
+    repository.write(
+        "tests/test_bus.py",
+        "from tests.fixtures import later\n" + TEST_MODULE,
+    )
+
+    exit_code, output = repository.check(capsys, "", base="conftest")
+
+    assert exit_code == 1
+    assert output.split("\n\n")[0].splitlines() == [
+        "Files of the tests that changed in another way:",
+        "  tests/conftest.py",
+        "    line 2: from tests.fixtures import later",
+    ]
+
+
 def test_main_asks_for_a_test_of_the_example(repository, capsys):
     repository.write("example/app/tests.py", "def test_app():\n    assert True\n")
     repository.commit()
@@ -713,6 +1031,10 @@ def test_main_asks_for_a_test_of_the_example(repository, capsys):
     [
         ("tox.ini", "[tox]\nenvlist = py313\n"),
         (".github/workflows/tests.yml", "on: push\n"),
+        (".github/actions/tests/action.yml", "runs: {}\n"),
+        (".pre-commit-config.yaml", "repos: []\n"),
+        (".flake8", "[flake8]\nignore = E\n"),
+        ("noxfile.py", "import nox\n"),
         (".github/pull_request_template.md", "## Review\n"),
         ("AGENTS.md", "No rules.\n"),
         ("CLAUDE.md", "No rules.\n"),
@@ -805,15 +1127,27 @@ def test_main_asks_for_a_new_exclusion(repository, capsys):
         '    limit: int = "three"  # type: ignore[assignment]\n'
         "    if stops:  # pragma: no cover\n"
         "        return 1\n"
-        "    return limit\n",
+        "    return limit\n"
+        "\n"
+        "\n"
+        'NOTE = "# noqa, # type: ignore and # pragma: no mutate"\n',
     )
     repository.write(
         "django_migrations_ci/trém.py",
         "def train():  # pragma: nocover\n    return 3\n",
     )
     repository.write("django_migrations_ci/broken.py", "def broken(:\n    return 4\n")
-    # Only the package is measured, so a comment in a test excludes nothing.
-    repository.write("tests/test_car.py", "CAR = 2  # pragma: no cover\n")
+    # Only the package is measured, so that comment in a test excludes
+    # nothing. ruff and mypy read the tests too.
+    repository.write(
+        "tests/test_car.py",
+        "CAR = 2  # pragma: no cover\n"
+        "import os  # noqa: F401\n"
+        'NOTE = "# noqa"\n'
+        "# fmt: off\n",
+    )
+    # Python cannot tell what is a comment here.
+    repository.write("example/tests.py", 'NOTE = """A text  # type: ignore\n')
     repository.commit()
 
     text = COMPLETE_TEXT.format(changed="None.")
@@ -821,7 +1155,7 @@ def test_main_asks_for_a_new_exclusion(repository, capsys):
 
     assert exit_code == 1
     assert output.split("\n\n")[0].splitlines() == [
-        "New lines of the package that a check leaves out:",
+        "New lines that a check leaves out:",
         # What coverage cannot read, it doesn't measure.
         "  django_migrations_ci/broken.py:1: def broken(:",
         "  django_migrations_ci/broken.py:2: return 4",
@@ -845,21 +1179,38 @@ def test_main_asks_for_a_new_exclusion(repository, capsys):
         "  django_migrations_ci/bus.py:24: return 1",
         "  django_migrations_ci/trém.py:1: def train():  # pragma: nocover",
         "  django_migrations_ci/trém.py:2: return 3",
+        '  example/tests.py:1: NOTE = """A text  # type: ignore',
+        "  tests/test_car.py:2: import os  # noqa: F401",
+        "  tests/test_car.py:4: # fmt: off",
     ]
     assert (
         DOES_NOT_HAVE + "`django_migrations_ci/broken.py`, "
-        "`django_migrations_ci/bus.py`, `django_migrations_ci/trém.py`\n"
+        "`django_migrations_ci/bus.py`, `django_migrations_ci/trém.py`, "
+        "`example/tests.py`, `tests/test_car.py`\n"
     ) in output
 
     text = COMPLETE_TEXT.format(
         changed=(
             "No test can reach `django_migrations_ci/bus.py`, "
-            "`django_migrations_ci/broken.py` and `django_migrations_ci/trém.py`."
+            "`django_migrations_ci/broken.py` and `django_migrations_ci/trém.py`.\n"
+            "`example/tests.py` and `tests/test_car.py` are as they have to be."
         ),
     )
     exit_code, output = repository.check(capsys, text)
 
     assert exit_code == 0
+
+
+def test_main_does_not_ask_for_a_comment_that_was_there(repository, capsys):
+    repository.write("tests/test_car.py", "import os  # noqa: F401\n")
+    repository.commit()
+    repository.git("tag", "comment")
+    repository.write("README.md", "# Another title\n")
+
+    exit_code, output = repository.check(capsys, "", base="comment")
+
+    assert exit_code == 0
+    assert NOTHING in output
 
 
 def test_main_asks_for_what_new_settings_of_coverage_exclude(repository, capsys):
