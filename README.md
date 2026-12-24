@@ -230,10 +230,13 @@ the databases restored from the cache continue at the same ids.
 
 A value in an Oracle column of the `JSON` type can have a type that JSON text
 doesn't have, like a date or a double. To keep it, the dump has the extended
-text of Oracle, where a date is the object `{"$oracleDate": "2020-02-29T00:00:00"}`.
-A load reads every object of that form as the value it stands for. So the dump
-fails when a column has one of them as an object, like the `{"$oid": "..."}` of
-the Extended JSON of MongoDB, instead of caching another value in its place.
+text of Oracle for a value with such a type, where a date is the object
+`{"$oracleDate": "2020-02-29T00:00:00"}`, and the plain JSON text for the other
+values. In an extended text Oracle reads every object of that form as the value
+it stands for, also one that is an object in the column, like the
+`{"$oid": "..."}` of the Extended JSON of MongoDB. No text keeps a value that
+has a date and an object like that, so the dump fails on it instead of caching
+another value in its place. It is the same for a vector of bits in a JSON value.
 
 A database restored from the cache has the same rows as the one the migrations
 create, with one known exception. On MySQL, a number inside a JSON value can
