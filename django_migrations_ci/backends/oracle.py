@@ -13,6 +13,7 @@ as the test user.
 
 import decimal
 import json
+import operator
 import re
 from contextlib import contextmanager
 
@@ -200,7 +201,9 @@ IDENTITY_COLUMNS = f"""
 # An identity that takes the ids of the rows of a dump, while they are loaded.
 BY_DEFAULT = ("BY DEFAULT", "NO")
 
-# DDL of all objects of a type, as statements separated by NUL characters.
+# DDL of all objects of a type: the name of an object and a statement of it,
+# for each statement, all of them ended by NUL characters. An object can have
+# more than one statement, and not all of them have its name.
 # One DBMS_METADATA.GET_DDL call for each object is too slow.
 FETCH_DDL = """
 DECLARE
@@ -210,7 +213,9 @@ DECLARE
 BEGIN
     handle := DBMS_METADATA.OPEN(:object_type);
     DBMS_METADATA.SET_FILTER(handle, 'NAME_EXPR', :name_expr);
-    DBMS_METADATA.SET_COUNT(handle, 100);
+    -- A fetch gives the statements of one object: where an object ends.
+    DBMS_METADATA.SET_COUNT(handle, 1);
+    DBMS_METADATA.SET_PARSE_ITEM(handle, 'NAME');
     transform := DBMS_METADATA.ADD_TRANSFORM(handle, 'DDL');
     DBMS_METADATA.SET_TRANSFORM_PARAM(transform, 'PRETTY', FALSE);
     DBMS_METADATA.SET_TRANSFORM_PARAM(transform, 'SQLTERMINATOR', FALSE);
@@ -230,6 +235,10 @@ BEGIN
         ddls := DBMS_METADATA.FETCH_DDL(handle);
         EXIT WHEN ddls IS NULL;
         FOR i IN 1 .. ddls.COUNT LOOP
+            -- The first statement of an object creates it, and has its name.
+            DBMS_LOB.APPEND(
+                :statements, TO_CLOB(ddls(1).parsedItems(1).value || CHR(0))
+            );
             DBMS_LOB.APPEND(:statements, ddls(i).ddlText);
             DBMS_LOB.WRITEAPPEND(:statements, 1, CHR(0));
         END LOOP;
@@ -566,6 +575,12 @@ def _decode(kind, value):
 
 
 def _fetch_ddl(cursor, database, object_type, names):
+    """Return the DDL of the objects of a type, in the order of their names.
+
+    Oracle gives them in any order, and not always in the same one. With an
+    order of its own, the dump of a database is the same file every time, and
+    so is the dump of a database that was loaded from it.
+    """
     statements = cursor.var(database.DB_TYPE_CLOB)
     cursor.execute(
         FETCH_DDL,
@@ -573,9 +588,14 @@ def _fetch_ddl(cursor, database, object_type, names):
         name_expr=f"IN ({names})",
         statements=statements,
     )
+    parts = statements.getvalue().read().split("\0")[:-1]
+    # The name of an object, and then a statement of it.
+    named = zip(parts[::2], parts[1::2], strict=True)
+    # The statements of an object stay as they came: the sort keeps the order
+    # of what has the same name.
     return [
         {"sql": statement.strip()}
-        for statement in statements.getvalue().read().split("\0")[:-1]
+        for _, statement in sorted(named, key=operator.itemgetter(0))
     ]
 
 

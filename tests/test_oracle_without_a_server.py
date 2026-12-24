@@ -302,6 +302,53 @@ def test_load_a_row_with_a_value_for_no_column():
     assert all(call[0] != "executemany" for call in connection.calls)
 
 
+class DdlCursor:
+    """A cursor that answers the block of FETCH_DDL with a given text."""
+
+    def __init__(self, text):
+        self.text = text
+        self.calls = []
+
+    def var(self, kind):
+        return SimpleNamespace(kind=kind, getvalue=lambda: Lob(self.text))
+
+    def execute(self, sql, **binds):
+        self.calls.append((sql, binds))
+
+
+def test_fetch_ddl_in_the_order_of_the_names():
+    """Oracle gives the objects of a type in any order: a dump has its own."""
+    # The name of an object before each of its statements.
+    cursor = DdlCursor(
+        'M\0 CREATE INDEX "M" ON t (c) \0'
+        'Z\0CREATE INDEX "Z" ON t (a)\0'
+        'A\0CREATE UNIQUE INDEX "A" ON t (b)\0'
+        'A\0ALTER INDEX "A" UNUSABLE\0'
+    )
+
+    statements = oracle._fetch_ddl(cursor, Driver, "INDEX", "SELECT names")
+
+    assert statements == [
+        # The statements of an object stay together, as they came.
+        {"sql": 'CREATE UNIQUE INDEX "A" ON t (b)'},
+        {"sql": 'ALTER INDEX "A" UNUSABLE'},
+        {"sql": 'CREATE INDEX "M" ON t (c)'},
+        {"sql": 'CREATE INDEX "Z" ON t (a)'},
+    ]
+    ((sql, binds),) = cursor.calls
+    assert sql == oracle.FETCH_DDL
+    assert binds.pop("statements").kind == Driver.DB_TYPE_CLOB
+    assert binds == {"object_type": "INDEX", "name_expr": "IN (SELECT names)"}
+
+
+def test_fetch_ddl_with_a_name_and_no_statement():
+    """A text that is not a name before each statement stops the dump."""
+    cursor = DdlCursor('A\0CREATE INDEX "A" ON t (a)\0B\0')
+
+    with pytest.raises(ValueError, match="zip"):
+        oracle._fetch_ddl(cursor, Driver, "INDEX", "SELECT names")
+
+
 class DataCursor:
     """The cursor that reads the rows of a table, some at a time."""
 
