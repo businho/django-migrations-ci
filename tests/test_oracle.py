@@ -1637,6 +1637,76 @@ def test_dump_and_load_json_values(tmp_path):
     assert (tmp_path / "dump_again").read_text() == (tmp_path / "dump").read_text()
 
 
+# A string of a number of characters: its text has two more, the quotes.
+JSON_STRING = "JSON_SCALAR(RPAD(TO_CLOB('{}'), {}, '{}'))"
+LONG_JSON_VALUES = [
+    ("JSON('1')", "JSON('2')"),
+    # The longest text that is a VARCHAR2 for a bind: 32767 bytes.
+    (JSON_STRING.format("x", 32765, "x"), "NULL"),
+    # A byte more, and a value of another column in the same row.
+    (JSON_STRING.format("x", 32766, "x"), "JSON('3')"),
+    # 32768 bytes in fewer characters.
+    ("NULL", JSON_STRING.format("é", 16383, "é")),
+    ("JSON('4')", "JSON('5')"),
+    # A date in a long value.
+    (
+        (
+            "JSON_OBJECT('d' VALUE JSON_SCALAR(DATE '2020-02-29'), "
+            "'s' VALUE RPAD(TO_CLOB('x'), 100000, 'x') RETURNING JSON)"
+        ),
+        "JSON_SCALAR(DATE '2020-02-29')",
+    ),
+]
+INSERT_LONG_JSON = "INSERT INTO doc VALUES ({}, {}, {})"
+LONG_JSON_STATE = """
+    SELECT id, DBMS_LOB.GETLENGTH(JSON_SERIALIZE(data RETURNING CLOB)),
+           LENGTHB(JSON_SERIALIZE(more RETURNING VARCHAR2(4000) TRUNCATE)),
+           DBMS_LOB.GETLENGTH(JSON_SERIALIZE(more RETURNING CLOB)),
+           JSON_VALUE(data, '$.d.type()'), JSON_VALUE(more, '$.type()')
+    FROM doc ORDER BY id
+"""
+
+
+def test_dump_and_load_json_values_with_a_long_text(tmp_path):
+    """A text that is no VARCHAR2 for a bind is loaded too, between the others."""
+    connection = connections["default"]
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            _execute(
+                cursor,
+                "CREATE TABLE doc (id NUMBER PRIMARY KEY, data JSON, more JSON)",
+                *(
+                    INSERT_LONG_JSON.format(number, data, more)
+                    for number, (data, more) in enumerate(LONG_JSON_VALUES, start=1)
+                ),
+            )
+            before = _query(cursor, LONG_JSON_STATE)
+        connection.connection.commit()
+        oracle.dump(connection, tmp_path / "dump")
+
+    assert before == [
+        (1, 1, 1, 1, None, "number"),
+        (2, 32767, None, None, None, None),
+        (3, 32768, 1, 1, None, "number"),
+        # Two bytes for each of its 16383 letters.
+        (4, None, 4000, 16385, None, "string"),
+        (5, 1, 1, 1, None, "number"),
+        (6, 100034, 21, 21, "date", "date"),
+    ]
+
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        oracle.load(connection, (tmp_path / "dump").read_text())
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            assert _query(cursor, LONG_JSON_STATE) == before
+        oracle.dump(connection, tmp_path / "again")
+
+    assert (tmp_path / "again").read_bytes() == (tmp_path / "dump").read_bytes()
+
+
 def test_dump_and_load_boolean_values(tmp_path):
     """A column of the BOOLEAN type, which Oracle has from 23."""
     connection = connections["default"]

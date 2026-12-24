@@ -6,6 +6,7 @@ and the format of the file. What Oracle answers is in tests/test_oracle.py.
 
 import contextlib
 import copy
+import dataclasses
 import decimal
 import json
 import re
@@ -300,6 +301,75 @@ def test_load_a_row_with_a_value_for_no_column():
         oracle.load(connection, json.dumps(line))
 
     assert all(call[0] != "executemany" for call in connection.calls)
+
+
+@dataclasses.dataclass
+class TemporaryLob:
+    """A temporary LOB of the driver: its type, and what was written in it."""
+
+    type: str
+    written: list = dataclasses.field(default_factory=list)
+
+    def write(self, text):
+        self.written.append(text)
+
+
+class LobConnection(Connection):
+    """A connection that also creates temporary LOBs."""
+
+    def ensure_connection(self):
+        super().ensure_connection()
+        self.connection.createlob = TemporaryLob
+
+
+def test_load_rows_with_a_long_json_text():
+    """A JSON text that is no VARCHAR2 for a bind is a LOB.
+
+    With the other JSON values of its row, in a statement with the rows like it
+    that come next: the rows are loaded in the order of the dump.
+    """
+    # 32767 bytes: the longest VARCHAR2.
+    longest = f'"{"x" * 32765}"'
+    long = f'"{"x" * 32766}"'
+    # 32768 bytes in 16385 characters.
+    letters = f'"{"é" * 16383}"'
+    insert = {
+        "sql": "INSERT INTO t VALUES (:1, JSON(:2 EXTENDED), JSON(:3 EXTENDED), :4)",
+        "binds": ["number", "json", "json", "clob"],
+        "rows": [
+            [1, "1", longest, "c"],
+            # The long text of a CLOB column is no bind of a function.
+            [2, long, "2", long],
+            [3, None, letters, None],
+            [4, "3", None, long],
+            [5, letters, long, "c"],
+        ],
+    }
+    connection = LobConnection()
+
+    oracle.load(connection, json.dumps(insert))
+
+    def lob(value):
+        return TemporaryLob(Driver.DB_TYPE_CLOB, [value])
+
+    sizes = (
+        "setinputsizes",
+        (None, Driver.DB_TYPE_CLOB, Driver.DB_TYPE_CLOB, Driver.DB_TYPE_CLOB),
+    )
+    assert connection.calls == [
+        sizes,
+        ("executemany", insert["sql"], [[1, "1", longest, "c"]]),
+        sizes,
+        (
+            "executemany",
+            insert["sql"],
+            [[2, lob(long), lob("2"), long], [3, None, lob(letters), None]],
+        ),
+        sizes,
+        ("executemany", insert["sql"], [[4, "3", None, long]]),
+        sizes,
+        ("executemany", insert["sql"], [[5, lob(letters), lob(long), "c"]]),
+    ]
 
 
 class DdlCursor:

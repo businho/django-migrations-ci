@@ -12,6 +12,7 @@ as the test user.
 """
 
 import decimal
+import itertools
 import json
 import re
 from contextlib import contextmanager
@@ -117,6 +118,10 @@ INPUT_SIZES = {
     "json": "DB_TYPE_CLOB",
     "nclob": "DB_TYPE_NCLOB",
 }
+# The bytes of the longest text that is a VARCHAR2 for a bind. python-oracledb
+# binds a longer one in a way that a column takes, and a function like JSON
+# doesn't (ORA-01461).
+MAX_VARCHAR2 = 32767
 # python-oracledb 26 binds empty LOBs as nulls, so they are created in SQL.
 EMPTY_LOB_EXPRESSIONS = {
     "blob": "COALESCE(TO_BLOB({}), EMPTY_BLOB())",
@@ -311,20 +316,20 @@ def load(connection, content):
                 cursor.execute(entry["sql"])
                 continue
             kinds = entry["binds"]
-            input_sizes = (INPUT_SIZES.get(kind) for kind in kinds)
-            cursor.setinputsizes(
-                *(size and getattr(connection.Database, size) for size in input_sizes)
-            )
-            cursor.executemany(
-                entry["sql"],
-                [
-                    [
-                        _decode(kind, value)
-                        for kind, value in zip(kinds, row, strict=True)
-                    ]
-                    for row in entry["rows"]
-                ],
-            )
+            input_sizes = [INPUT_SIZES.get(kind) for kind in kinds]
+            rows = [
+                [_decode(kind, value) for kind, value in zip(kinds, row, strict=True)]
+                for row in entry["rows"]
+            ]
+            for batch in _batches(connection, kinds, rows):
+                # The sizes are for one statement.
+                cursor.setinputsizes(
+                    *(
+                        size and getattr(connection.Database, size)
+                        for size in input_sizes
+                    )
+                )
+                cursor.executemany(entry["sql"], batch)
 
 
 def database_exists(connection, database_name):
@@ -613,6 +618,39 @@ def _encode(kind, value):
     if kind == "number" and re.fullmatch(r"-?\d+", value):
         return int(value)
     return value
+
+
+def _batches(connection, kinds, rows):
+    """Give the rows for each statement of a load, in the order that they have.
+
+    The text of a JSON value is a bind of the JSON function, which takes a text
+    that is a VARCHAR2 and not a longer one. A temporary LOB works for every
+    length, with more round trips to create it. A bind is a LOB in all the rows
+    of a statement or in none, so the rows with a long text go in statements of
+    their own, with a LOB for each of their JSON values.
+    """
+    texts = [position for position, kind in enumerate(kinds) if kind == "json"]
+
+    def has_long_text(row):
+        return any(
+            row[position] is not None and len(row[position].encode()) > MAX_VARCHAR2
+            for position in texts
+        )
+
+    for long, group in itertools.groupby(rows, has_long_text):
+        batch = list(group)
+        if long:
+            for row in batch:
+                for position in texts:
+                    if row[position] is not None:
+                        row[position] = _lob(connection, row[position])
+        yield batch
+
+
+def _lob(connection, text):
+    lob = connection.connection.createlob(connection.Database.DB_TYPE_CLOB)
+    lob.write(text)
+    return lob
 
 
 def _decode(kind, value):
