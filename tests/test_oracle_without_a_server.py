@@ -612,12 +612,25 @@ def test_dump_rows_reads_a_batch_in_one_round_trip():
 
 
 class JsonCursor(Cursor):
-    """A cursor of a table with JSON columns: its answer, and the rows it reads."""
+    """A cursor of a table with JSON columns: its answer, and the rows it reads.
+
+    A row is its values and, when the query asks which of its JSON values have a
+    type that JSON text has not, the numbers that say it.
+    """
 
     def __init__(self, calls, answer, *batches):
         super().__init__(calls, [answer])
-        data_cursor = DataCursor(*batches)
-        data_cursor.execute = lambda sql: calls.append(("read", sql))
+        data_cursor = DataCursor()
+
+        def execute(sql):
+            calls.append(("read", sql))
+            asked = "DBMS_LOB.COMPARE" in sql
+            data_cursor.batches = [
+                [(*values, *typed) if asked else values for values, typed in batch]
+                for batch in batches
+            ]
+
+        data_cursor.execute = execute
         self.connection = SimpleNamespace(
             cursor=lambda: contextlib.nullcontext(data_cursor)
         )
@@ -654,14 +667,14 @@ def test_dump_rows_of_json_columns():
     calls = []
     double = '{"$numberDouble":1.5}'
     rows = [
-        # After the values, a number for each JSON column.
-        ("1", Lob("a"), Lob(double), Lob("[]"), -1, 0),
-        ("2", Lob("b"), Lob('{"$oid":"00"}'), None, 0, None),
-        ("3", Lob("c"), Lob("1"), Lob(double), 0, -1),
-        ("4", Lob("d"), Lob(double), Lob("2"), -1, 0),
-        ("5", None, None, Lob("3"), None, 0),
+        # The values of a row, and a number for each of its JSON values.
+        (("1", Lob("a"), Lob(double), Lob("[]")), (-1, 0)),
+        (("2", Lob("b"), Lob('{"$oid":"00"}'), None), (0, None)),
+        (("3", Lob("c"), Lob("1"), Lob(double)), (0, -1)),
+        (("4", Lob("d"), Lob(double), Lob("2")), (-1, 0)),
+        (("5", None, None, Lob("3")), (None, 0)),
         # An empty CLOB, which is created in SQL.
-        ("6", Lob(""), Lob(double), Lob(double), -1, -1),
+        (("6", Lob(""), Lob(double), Lob(double)), (-1, -1)),
     ]
     cursor = JsonCursor(calls, (0, None), rows[:4], rows[4:])
     columns = [("ID", "NUMBER"), ("NOTE", "CLOB"), ("DATA", "JSON"), ("MORE", "JSON")]
@@ -727,7 +740,7 @@ def test_dump_rows_of_json_columns():
 def test_dump_rows_of_a_json_value_that_no_text_keeps():
     """The dump stops before it reads a row."""
     calls = []
-    row = ("1", Lob('[{"$oracleDate":"2020-02-29T00:00:00"},{"$oid":"00"}]'), -1)
+    row = (("1", Lob('[{"$oracleDate":"2020-02-29T00:00:00"},{"$oid":"00"}]')), (-1,))
     cursor = JsonCursor(calls, (3, "AAAYFsAAYAAAAGkAAA"), [row])
     columns = [("ID", "NUMBER"), ("DATA", "JSON")]
 
