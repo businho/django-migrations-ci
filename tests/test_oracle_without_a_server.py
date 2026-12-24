@@ -349,6 +349,136 @@ def test_fetch_ddl_with_a_name_and_no_statement():
         oracle._fetch_ddl(cursor, Driver, "INDEX", "SELECT names")
 
 
+def test_fetch_ddl_after_what_the_objects_need():
+    """With what each object needs, an object comes after the ones it needs."""
+    cursor = DdlCursor(
+        'A\0CREATE VIEW "A"\0'
+        'M\0CREATE VIEW "M"\0'
+        'Z\0CREATE VIEW "Z"\0'
+        'Z\0COMMENT ON TABLE "Z"\0'
+    )
+    needs = {
+        # A view needs another one through a function, which is not a view.
+        ("M", "VIEW"): {("F", "FUNCTION")},
+        ("F", "FUNCTION"): {("Z", "VIEW")},
+        # An index with the name of a view is not the view.
+        ("A", "INDEX"): {("M", "VIEW")},
+    }
+    asked = []
+
+    def read(cursor):
+        asked.append(cursor)
+        return needs
+
+    statements = oracle._fetch_ddl(cursor, Driver, "VIEW", "SELECT names", read)
+
+    assert statements == [
+        {"sql": 'CREATE VIEW "A"'},
+        {"sql": 'CREATE VIEW "Z"'},
+        {"sql": 'COMMENT ON TABLE "Z"'},
+        {"sql": 'CREATE VIEW "M"'},
+    ]
+    assert asked == [cursor]
+
+
+def test_fetch_ddl_of_two_objects_after_what_they_need():
+    cursor = DdlCursor('A\0CREATE VIEW "A"\0Z\0CREATE VIEW "Z"\0')
+
+    statements = oracle._fetch_ddl(
+        cursor,
+        Driver,
+        "VIEW",
+        "SELECT names",
+        lambda _: {("A", "VIEW"): {("Z", "VIEW")}},
+    )
+
+    assert statements == [{"sql": 'CREATE VIEW "Z"'}, {"sql": 'CREATE VIEW "A"'}]
+
+
+@pytest.mark.parametrize(
+    "text", ["", 'A\0CREATE VIEW "A"\0A\0COMMENT ON TABLE "A"\0'], ids=["none", "one"]
+)
+def test_fetch_ddl_of_one_object_reads_nothing_more(text):
+    """Most schemas have no view to put in order, and no query for it."""
+    cursor = DdlCursor(text)
+
+    statements = oracle._fetch_ddl(cursor, Driver, "VIEW", "SELECT names", pytest.fail)
+
+    assert len(statements) == text.count("A\0")
+    assert len(cursor.calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("names", "needs", "expected"),
+    [
+        pytest.param(set(), {}, [], id="nothing"),
+        pytest.param({"b", "c", "a"}, {}, ["a", "b", "c"], id="the names"),
+        pytest.param(
+            {"a", "m", "z"},
+            {"a": {"m"}, "m": {"z"}},
+            ["z", "m", "a"],
+            id="each one after the one that it needs",
+        ),
+        pytest.param(
+            {"a", "b", "c", "d"},
+            {"a": {"d", "c"}},
+            ["c", "d", "a", "b"],
+            id="the ones that one needs, in their order",
+        ),
+        pytest.param(
+            {"a", "z"},
+            {"a": {"f"}, "f": {"z"}},
+            ["z", "f", "a"],
+            id="through one that is not of the names",
+        ),
+        pytest.param(
+            {"a", "b", "c", "d"},
+            {"a": {"b", "c"}, "b": {"d"}, "c": {"d"}},
+            ["d", "b", "c", "a"],
+            id="one that two of them need",
+        ),
+        pytest.param({"a", "b"}, {"a": {"a"}}, ["a", "b"], id="one needs itself"),
+        pytest.param(
+            {"a", "b", "c"},
+            {"a": {"c"}, "c": {"b"}, "b": {"a"}},
+            ["b", "c", "a"],
+            id="a circle",
+        ),
+    ],
+)
+def test_in_order(names, needs, expected):
+    assert oracle._in_order(names, needs) == expected
+
+
+def test_in_order_of_a_long_chain():
+    """Each one is not a call inside the call of the one before it."""
+    needs = {number: {number + 1} for number in range(5000)}
+
+    assert oracle._in_order({0}, needs) == list(range(5000, -1, -1))
+
+
+def test_dependencies():
+    calls = []
+    cursor = Cursor(
+        calls,
+        [
+            ("A", "VIEW", "F", "FUNCTION"),
+            ("F", "FUNCTION", "Z", "VIEW"),
+            ("A", "VIEW", "Z", "VIEW"),
+            # A foreign key that Oracle has in both places.
+            ("A", "VIEW", "Z", "VIEW"),
+            ("A", "PACKAGE BODY", "A", "PACKAGE"),
+        ],
+    )
+
+    assert oracle._dependencies(cursor) == {
+        ("A", "VIEW"): {("F", "FUNCTION"), ("Z", "VIEW")},
+        ("F", "FUNCTION"): {("Z", "VIEW")},
+        ("A", "PACKAGE BODY"): {("A", "PACKAGE")},
+    }
+    assert calls == [("execute", oracle.DEPENDENCIES)]
+
+
 class DataCursor:
     """The cursor that reads the rows of a table, some at a time."""
 

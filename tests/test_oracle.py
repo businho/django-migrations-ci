@@ -410,9 +410,8 @@ def test_fetch_ddl_keeps_the_statements_of_an_object_together(connection, cursor
     ]
 
 
-# Objects of each type that a dump asks Oracle for, and constraints of views.
-# In each list, the first one that is created has the last name, and no object
-# needs another one of the list.
+# Objects of each type that a dump asks Oracle for. In each list, the first
+# one that is created has the last name, and no object needs another one.
 ANY_ORDER = [
     [
         """
@@ -493,15 +492,6 @@ ANY_ORDER = [
             FUNCTION two RETURN NUMBER IS BEGIN RETURN 2; END;
         END;
         """,
-        # The constraint with the last name is of the view with the first one.
-        """
-        ALTER VIEW a_names ADD CONSTRAINT z_names_key
-        UNIQUE (name) DISABLE NOVALIDATE
-        """,
-        """
-        ALTER VIEW z_notes ADD CONSTRAINT a_notes_key
-        UNIQUE (note) DISABLE NOVALIDATE
-        """,
     ],
 ]
 # Rows for those tables, after their triggers and before the next dump.
@@ -571,25 +561,14 @@ def test_fetch_ddl_in_the_order_of_the_names():
                 ("CREATE", "M_TEXT"),
                 ("CREATE", "Z_NOTE"),
             ]
-
-            # The first name of each of these is the table, or the view.
-            def constraints(object_type, names):
-                statements = oracle._fetch_ddl(
-                    cursor, connection.Database, object_type, names
-                )
-                return [
-                    re.search(r'CONSTRAINT "(\w+)"', statement["sql"]).group(1)
-                    for statement in statements
-                ]
-
-            assert constraints("CONSTRAINT", oracle.VIEW_CONSTRAINTS) == [
-                "A_NOTES_KEY",
-                "Z_NAMES_KEY",
-            ]
-            assert constraints("REF_CONSTRAINT", oracle.FOREIGN_KEYS) == [
-                "A_OTHER_FK",
-                "Z_OWNER_FK",
-            ]
+            # The first name of each one is the table.
+            foreign_keys = oracle._fetch_ddl(
+                cursor, connection.Database, "REF_CONSTRAINT", oracle.FOREIGN_KEYS
+            )
+            assert [
+                re.search(r'CONSTRAINT "(\w+)"', statement["sql"]).group(1)
+                for statement in foreign_keys
+            ] == ["A_OTHER_FK", "Z_OWNER_FK"]
             assert ddl("TRIGGER", oracle.TRIGGERS) == [
                 ("CREATE", "A_UPPER"),
                 ("ALTER", "A_UPPER"),
@@ -1222,10 +1201,9 @@ def test_dump_of_the_same_objects_created_in_another_order(tmp_path):
 
     dump = (tmp_path / "dump").read_text()
     assert (tmp_path / "dump_again").read_text() == dump
-    # The 28 objects, the second statement of the 2 triggers, the 2 constraints
-    # of the views, the rows of the 3 tables, an identity, the 2 comments and
-    # the compile.
-    assert dump.count("\n") == 39
+    # The 28 objects, the second statement of the 2 triggers, the rows of the 3
+    # tables, an identity, the 2 comments and the compile.
+    assert dump.count("\n") == 37
 
 
 def test_load_objects_that_need_others_of_later_names(tmp_path):
@@ -1301,10 +1279,10 @@ NOT_RELIED = ("NOT VALIDATED", None)
 
 
 def test_dump_and_load_views_with_constraints(tmp_path):
-    """A view can have a foreign key to a view that a load creates after it.
+    """A view can have a foreign key to a view that was created after it.
 
-    The constraints of the views are in a dump after all the views, as the
-    foreign keys of the tables are after all the tables.
+    The constraints of a view are inside its statement, so a load has to create
+    the view of the key first.
     """
     connection = connections["default"]
     # A name that Oracle gave is another one in another database.
@@ -1346,8 +1324,7 @@ def test_dump_and_load_views_with_constraints(tmp_path):
                 ALTER VIEW a_items ADD CONSTRAINT a_items_table_fk
                 FOREIGN KEY (owner_id) REFERENCES owner (id) DISABLE NOVALIDATE
                 """,
-                # A view of a later view: it is invalid when its primary key
-                # is added.
+                # A view of a view of a later name, with a primary key.
                 "CREATE VIEW m_names AS SELECT id, name FROM z_owners",
                 """
                 ALTER VIEW m_names ADD CONSTRAINT m_names_pk
@@ -1406,5 +1383,161 @@ def test_dump_and_load_views_with_constraints(tmp_path):
             # The check of the view is still there.
             with pytest.raises(connection.Database.DatabaseError, match="ORA-01402"):
                 cursor.execute("INSERT INTO checked VALUES (-1, 'no')")
+
+    assert (tmp_path / "dump_again").read_text() == (tmp_path / "dump").read_text()
+
+
+# Views with a foreign key to a view that needs a view of a later name. Each
+# view with a foreign key is created before the view of the key, so the order
+# that they were created in is not one to load them in, and the order of their
+# names is not one either.
+VIEWS_THAT_NEED_VIEWS = [
+    "CREATE TABLE item (id NUMBER PRIMARY KEY, owner_id NUMBER)",
+    # The view of the key needs the later view through a function.
+    "CREATE VIEW a_items AS SELECT id, owner_id FROM item",
+    "CREATE VIEW z_counted AS SELECT id FROM item",
+    """
+    CREATE FUNCTION counted RETURN NUMBER IS
+        items_found NUMBER;
+    BEGIN
+        SELECT COUNT(*) INTO items_found FROM z_counted;
+        RETURN items_found;
+    END;
+    """,
+    "CREATE VIEW m_owners AS SELECT id, counted AS items FROM item",
+    """
+    ALTER VIEW m_owners ADD CONSTRAINT m_owners_pk
+    PRIMARY KEY (id) DISABLE NOVALIDATE
+    """,
+    """
+    ALTER VIEW a_items ADD CONSTRAINT a_items_fk
+    FOREIGN KEY (owner_id) REFERENCES m_owners DISABLE NOVALIDATE
+    """,
+    # Oracle forgets that a view needs the view of its foreign key when the
+    # view compiles again.
+    "ALTER VIEW a_items COMPILE",
+    # The view of the key needs the later view through a synonym.
+    "CREATE VIEW c_things AS SELECT id, owner_id FROM item",
+    "CREATE VIEW z_names AS SELECT id FROM item",
+    "CREATE SYNONYM names FOR z_names",
+    "CREATE VIEW b_names AS SELECT id FROM names",
+    """
+    ALTER VIEW b_names ADD CONSTRAINT b_names_pk
+    PRIMARY KEY (id) DISABLE NOVALIDATE
+    """,
+    """
+    ALTER VIEW c_things ADD CONSTRAINT c_things_fk
+    FOREIGN KEY (owner_id) REFERENCES b_names DISABLE NOVALIDATE
+    """,
+    # A view needs a package and not its body. This body needs the view that
+    # has a foreign key to the view that needs the package.
+    "CREATE PACKAGE tools AS FUNCTION found RETURN NUMBER; END;",
+    "CREATE VIEW d_found AS SELECT id, tools.found AS found FROM item",
+    """
+    ALTER VIEW d_found ADD CONSTRAINT d_found_pk
+    PRIMARY KEY (id) DISABLE NOVALIDATE
+    """,
+    "CREATE VIEW e_things AS SELECT id, owner_id FROM item",
+    """
+    ALTER VIEW e_things ADD CONSTRAINT e_things_fk
+    FOREIGN KEY (owner_id) REFERENCES d_found DISABLE NOVALIDATE
+    """,
+    """
+    CREATE PACKAGE BODY tools AS
+        FUNCTION found RETURN NUMBER IS
+            things_found NUMBER;
+        BEGIN
+            SELECT COUNT(*) INTO things_found FROM e_things;
+            RETURN things_found;
+        END;
+    END;
+    """,
+    # A view of another schema with the name of a view of this one is not that
+    # view: the first of these two doesn't need the second.
+    "CREATE VIEW aa_users AS SELECT username FROM sys.all_users",
+    "CREATE VIEW all_users AS SELECT id FROM item",
+    "INSERT INTO item VALUES (1, 1)",
+]
+
+
+def test_fetch_ddl_of_views_after_the_views_that_they_need():
+    """A view comes after the views that it needs, and the rest by name."""
+    connection = connections["default"]
+    _create_test_db_for_every_type(connection)
+    with django.test_db(connection):
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            _execute(cursor, *VIEWS_THAT_NEED_VIEWS)
+
+            views = oracle._fetch_ddl(
+                cursor, connection.Database, "VIEW", oracle.VIEWS, oracle._dependencies
+            )
+
+            assert [name for _, name in _named(views)] == [
+                # The ones that need no view of this schema, by name.
+                "AA_USERS",
+                "ALL_USERS",
+                # The view of the function, the view of the key and then the
+                # view with the key, which has the first name.
+                "Z_COUNTED",
+                "M_OWNERS",
+                "A_ITEMS",
+                # The same with the synonym.
+                "Z_NAMES",
+                "B_NAMES",
+                "C_THINGS",
+                # The body of the package doesn't count.
+                "D_FOUND",
+                "E_THINGS",
+            ]
+
+
+def test_dump_and_load_views_that_need_other_views(tmp_path):
+    """A load creates each view after the views that it needs.
+
+    The view of a foreign key has to compile when the key is created, and it
+    doesn't before all that it reads is there.
+    """
+    connection = connections["default"]
+    state = [
+        """
+        SELECT object_type, object_name, status FROM user_objects
+        WHERE object_type <> 'INDEX' ORDER BY object_type, object_name
+        """,
+        """
+        SELECT c.table_name, c.constraint_name, r.table_name
+        FROM user_constraints c
+        JOIN user_constraints r ON r.constraint_name = c.r_constraint_name
+        ORDER BY c.table_name
+        """,
+        "SELECT id, items FROM m_owners",
+        "SELECT id, found FROM d_found",
+    ]
+    _create_test_db_for_every_type(connection)
+    with django.test_db(connection):
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            _execute(cursor, *VIEWS_THAT_NEED_VIEWS)
+            before = [_query(cursor, query) for query in state]
+            assert before[1:] == [
+                [
+                    ("A_ITEMS", "A_ITEMS_FK", "M_OWNERS"),
+                    ("C_THINGS", "C_THINGS_FK", "B_NAMES"),
+                    ("E_THINGS", "E_THINGS_FK", "D_FOUND"),
+                ],
+                [(1, 1)],
+                [(1, 1)],
+            ]
+        connection.connection.commit()
+        oracle.dump(connection, tmp_path / "dump")
+
+    _create_test_db_for_every_type(connection)
+    with django.test_db(connection):
+        oracle.load(connection, (tmp_path / "dump").read_text())
+        oracle.dump(connection, tmp_path / "dump_again")
+        with connection.connection.cursor() as cursor:
+            after = [_query(cursor, query) for query in state]
+            assert after == before
+            assert {status for *_, status in after[0]} == {"VALID"}
 
     assert (tmp_path / "dump_again").read_text() == (tmp_path / "dump").read_text()

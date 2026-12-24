@@ -13,7 +13,6 @@ as the test user.
 
 import decimal
 import json
-import operator
 import re
 from contextlib import contextmanager
 
@@ -150,18 +149,9 @@ INDEXES = f"""
         WHERE c.index_name = i.index_name AND c.constraint_type IN ('P', 'U')
       )
 """
-VIEWS = "SELECT view_name FROM user_views"
-# The primary keys and unique constraints of the views, which a foreign key of
-# another view can need. A view has its check and read only options in its own
-# statement: DBMS_METADATA gives no other statement for them.
-VIEW_CONSTRAINTS = f"""
-    SELECT constraint_name FROM user_constraints
-    WHERE constraint_type IN ('P', 'U') AND table_name IN ({VIEWS})
-"""
-# UNION ALL: with UNION, DBMS_METADATA takes longer to find them.
 FOREIGN_KEYS = f"""
     SELECT constraint_name FROM user_constraints
-    WHERE constraint_type = 'R' AND table_name IN ({TABLES} UNION ALL {VIEWS})
+    WHERE constraint_type = 'R' AND table_name IN ({TABLES})
 """
 COLUMNS = f"""
     SELECT table_name, column_name, data_type FROM user_tab_cols
@@ -180,6 +170,23 @@ SYNONYMS = "SELECT synonym_name FROM user_synonyms"
 PLSQL_OBJECTS = """
     SELECT object_name FROM user_objects
     WHERE object_type = '{}' AND generated = 'N'
+"""
+VIEWS = "SELECT view_name FROM user_views"
+# What each object of the schema needs to compile, each one a name and a type.
+# A view with a foreign key needs what the key refers to: that is from the
+# constraints, because Oracle takes it out of the dependencies when the view
+# compiles again. Only a foreign key refers to another constraint. What it
+# refers to is named a view here also when it is a table, which needs no place
+# among the views.
+DEPENDENCIES = f"""
+    SELECT name, type, referenced_name, referenced_type FROM user_dependencies
+    WHERE referenced_owner = USER
+    UNION ALL
+    SELECT c.table_name, 'VIEW', r.table_name, 'VIEW'
+    FROM user_constraints c
+    JOIN user_constraints r
+        ON r.owner = c.r_owner AND r.constraint_name = c.r_constraint_name
+    WHERE c.table_name IN ({VIEWS})
 """
 TRIGGERS = """
     SELECT trigger_name FROM user_triggers WHERE trigger_name NOT LIKE 'BIN$%'
@@ -238,10 +245,6 @@ BEGIN
     IF :object_type = 'TABLE' THEN
         -- Foreign keys are created after the data.
         DBMS_METADATA.SET_TRANSFORM_PARAM(transform, 'REF_CONSTRAINTS', FALSE);
-    END IF;
-    IF :object_type = 'VIEW' THEN
-        -- Their constraints are created after all the views.
-        DBMS_METADATA.SET_TRANSFORM_PARAM(transform, 'CONSTRAINTS', FALSE);
     END IF;
     DBMS_LOB.CREATETEMPORARY(:statements, TRUE);
     LOOP
@@ -395,12 +398,11 @@ def _dump(cursor, database):
     compiled = []
     for object_type, metadata_object_type in PLSQL_OBJECT_TYPES.items():
         compiled += ddl(metadata_object_type, PLSQL_OBJECTS.format(object_type))
-    compiled += ddl("VIEW", VIEWS)
+    # The constraints of a view are inside its statement. A foreign key needs
+    # the view that it refers to, and that one to compile, when it is created.
+    compiled += _fetch_ddl(cursor, database, "VIEW", VIEWS, _dependencies)
     yield from compiled
     yield from ddl("INDEX", INDEXES)
-    # A view can have a foreign key to a view that is created after it, so the
-    # constraints of the views come after all of them.
-    yield from ddl("CONSTRAINT", VIEW_CONSTRAINTS)
     yield from ddl("REF_CONSTRAINT", FOREIGN_KEYS)
     # Triggers are created after the data, so they don't fire while loading.
     triggers = ddl("TRIGGER", TRIGGERS)
@@ -590,12 +592,16 @@ def _decode(kind, value):
     return value
 
 
-def _fetch_ddl(cursor, database, object_type, names):
+def _fetch_ddl(cursor, database, object_type, names, needs=None):
     """Return the DDL of the objects of a type, in the order of their names.
 
     Oracle gives them in any order, and not always in the same one. A load
     creates them in the order of the dump, so with the order of Oracle the dump
     of a loaded database could be another file.
+
+    `needs` is a function that reads what each object of the schema needs.
+    With it, an object comes after the ones that it needs, and it is the order
+    of the names for the rest.
 
     A constraint with no name has the one that Oracle gave it. The statements
     of an object, and what is inside a statement, such as the constraints of a
@@ -609,14 +615,53 @@ def _fetch_ddl(cursor, database, object_type, names):
         statements=statements,
     )
     parts = statements.getvalue().read().split("\0")[:-1]
+    by_object = {}
     # The name of an object, and then a statement of it.
-    named = zip(parts[::2], parts[1::2], strict=True)
-    # The statements of an object stay as they came: the sort keeps the order
-    # of what has the same name.
+    for name, statement in zip(parts[::2], parts[1::2], strict=True):
+        by_object.setdefault((name, object_type), []).append({"sql": statement.strip()})
+    # One object has no order, so most schemas never read what theirs need.
+    needed = needs(cursor) if needs and len(by_object) > 1 else {}
     return [
-        {"sql": statement.strip()}
-        for _, statement in sorted(named, key=operator.itemgetter(0))
+        statement
+        for name in _in_order(by_object, needed)
+        # What an object needs can be of another type, with no statement here.
+        for statement in by_object.get(name, ())
     ]
+
+
+def _in_order(names, needs):
+    """Return the names in their order, each one after the ones that it needs.
+
+    What a name needs comes too, in its place, also when it is not one of the
+    names. In a circle no order is right: the one that closes it comes first.
+    """
+    ordered = []
+    seen = set()
+    for name in sorted(names):
+        # A list and not a function that calls itself, which Python stops after
+        # a thousand calls. With each one, whether what it needs came already.
+        waiting = [(name, False)]
+        while waiting:
+            node, after_its_needs = waiting.pop()
+            if after_its_needs:
+                ordered.append(node)
+            elif node not in seen:
+                seen.add(node)
+                waiting.append((node, True))
+                # The last of the list is the next one: the first in the order.
+                waiting += [
+                    (needed, False)
+                    for needed in sorted(needs.get(node, ()), reverse=True)
+                ]
+    return ordered
+
+
+def _dependencies(cursor):
+    """Return what each object of the schema needs: names with their types."""
+    needs = {}
+    for name, object_type, needed_name, needed_type in _rows(cursor, DEPENDENCIES):
+        needs.setdefault((name, object_type), set()).add((needed_name, needed_type))
+    return needs
 
 
 def _group_by_table(cursor, query):
