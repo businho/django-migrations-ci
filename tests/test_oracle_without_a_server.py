@@ -507,6 +507,80 @@ def test_dump_rows_with_a_value_for_no_column():
         list(statements)
 
 
+class JsonCursor(Cursor):
+    """A cursor of a table with JSON columns: its answers, and the rows it reads."""
+
+    def __init__(self, calls, changed, *batches):
+        super().__init__(calls, [(changed,)])
+        data_cursor = DataCursor(*batches)
+        data_cursor.execute = lambda sql: calls.append(("read", sql))
+        self.connection = SimpleNamespace(
+            cursor=lambda: contextlib.nullcontext(data_cursor)
+        )
+
+
+def test_dump_rows_of_json_columns():
+    """The text of a JSON value has its types, and Oracle says that a load keeps it."""
+    calls = []
+    row = ("1", Lob('{"$numberDouble":1.5}'), Lob("[]"))
+    cursor = JsonCursor(calls, 0, [row])
+    columns = [("ID", "NUMBER"), ("DATA", "JSON"), ("MORE", "JSON")]
+
+    statements = list(oracle._dump_rows(cursor, "T", columns, ["ID"], []))
+
+    data, more = (
+        f'JSON_SERIALIZE("{column}" RETURNING CLOB EXTENDED)'
+        for column in ("DATA", "MORE")
+    )
+    number = oracle.SELECT_EXPRESSIONS["number"].format('"ID"')
+    assert calls == [
+        (
+            "execute",
+            oracle.JSON_CHANGED.format(
+                table="T", column="DATA", loaded=f"JSON({data} EXTENDED)"
+            ),
+        ),
+        (
+            "execute",
+            oracle.JSON_CHANGED.format(
+                table="T", column="MORE", loaded=f"JSON({more} EXTENDED)"
+            ),
+        ),
+        (
+            "read",
+            " ".join(["SELECT", f"{number}, {data}, {more}", 'FROM "T" ORDER BY "ID"']),
+        ),
+    ]
+    assert statements == [
+        {
+            "sql": (
+                'INSERT INTO "T" ("ID", "DATA", "MORE") '
+                "VALUES (:1, JSON(:2 EXTENDED), JSON(:3 EXTENDED))"
+            ),
+            "binds": ["number", "json", "json"],
+            "rows": [[1, '{"$numberDouble":1.5}', "[]"]],
+        }
+    ]
+
+
+def test_dump_rows_of_a_json_value_that_a_load_would_change():
+    """The dump stops before it reads a row."""
+    calls = []
+    cursor = JsonCursor(calls, 3, [("1", Lob('{"$oid":"00"}'))])
+    columns = [("ID", "NUMBER"), ("DATA", "JSON")]
+
+    with pytest.raises(
+        NotImplementedError,
+        match=re.escape(
+            "Can't dump Oracle JSON column T.DATA: 3 of its values have an object "
+            'that a load reads as a value of another type, like {"$oid": "..."}.'
+        ),
+    ):
+        list(oracle._dump_rows(cursor, "T", columns, ["ID"], []))
+
+    assert [call for call, _ in calls] == ["execute"]
+
+
 def test_dump_writes_a_line_for_each_statement(mocker, tmp_path):
     statements = [
         {"sql": "CREATE TABLE ção (c CLOB)"},

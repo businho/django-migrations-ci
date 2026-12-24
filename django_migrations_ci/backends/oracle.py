@@ -84,13 +84,16 @@ KINDS = {
 # Intervals are added to zero to normalize the ones stored with mixed signs,
 # like python-oracledb binds timedelta(days=-1, seconds=1), because TO_CHAR
 # formats them wrong.
+# A value of the JSON type can have a type that JSON text has not, such as a
+# date or a double. The extended text has an object in its place, like
+# {"$oracleDate": "2020-02-29T00:00:00"}, and the plain text a string.
 SELECT_EXPRESSIONS = {
     "blob": "TO_BLOB({})",
     "clob": "TO_CLOB({})",
     "date": "TO_CHAR({}, 'SYYYY-MM-DD HH24:MI:SS')",
     "interval_ds": "TO_CHAR({} + INTERVAL '0' SECOND)",
     "interval_ym": "TO_CHAR({} + INTERVAL '0' MONTH)",
-    "json": "JSON_SERIALIZE({} RETURNING CLOB)",
+    "json": "JSON_SERIALIZE({} RETURNING CLOB EXTENDED)",
     "nclob": "TO_NCLOB({})",
     "number": "TO_CHAR({}, 'TM9', 'NLS_NUMERIC_CHARACTERS=''.,''')",
     "text": "{} || ''",
@@ -101,7 +104,7 @@ BIND_EXPRESSIONS = {
     "date": "TO_DATE({}, 'SYYYY-MM-DD HH24:MI:SS')",
     "interval_ds": "TO_DSINTERVAL({})",
     "interval_ym": "TO_YMINTERVAL({})",
-    "json": "JSON({})",
+    "json": "JSON({} EXTENDED)",
     "timestamp": "TO_TIMESTAMP({}, 'SYYYY-MM-DD HH24:MI:SS.FF9')",
     "timestamp_tz": "TO_TIMESTAMP_TZ({}, 'SYYYY-MM-DD HH24:MI:SS.FF9 TZR')",
 }
@@ -120,6 +123,18 @@ EMPTY_LOB_EXPRESSIONS = {
     "clob": "COALESCE(TO_CLOB({}), EMPTY_CLOB())",
     "nclob": "COALESCE(TO_NCLOB({}), TO_NCLOB(EMPTY_CLOB()))",
 }
+
+# How many values of a JSON column are another value after a load. A load
+# reads every object of the extended form as the value that the form stands
+# for: also one that is an object in the table, as the Extended JSON of MongoDB
+# has them. Oracle says which ones: the plain text of the value, and the one of
+# what its extended text is read as.
+JSON_CHANGED = """
+    SELECT COUNT(*) FROM "{table}" WHERE DBMS_LOB.COMPARE(
+        JSON_SERIALIZE("{column}" RETURNING CLOB),
+        JSON_SERIALIZE({loaded} RETURNING CLOB)
+    ) <> 0
+"""
 
 # The test user of Django, for a cursor of Django.
 USERS = "SELECT 1 FROM all_users WHERE username = %s"
@@ -413,6 +428,9 @@ def _dump(cursor, database):
 
 
 def _dump_rows(cursor, table, columns, primary_key, identity_columns):
+    for column, data_type in columns:
+        if _column_kind(table, column, data_type) == "json":
+            _check_json(cursor, table, column)
     # The name of each column, between quotes, and the kind of its values.
     columns = [
         (f'"{column}"', _column_kind(table, column, data_type))
@@ -568,6 +586,21 @@ def _column_kind(table, column, data_type):
         msg = f"Can't dump Oracle {data_type} column {table}.{column}."
         raise NotImplementedError(msg)
     return kind
+
+
+def _check_json(cursor, table, column):
+    """Stop the dump of a JSON column with a value that a load would change."""
+    read = SELECT_EXPRESSIONS["json"].format(f'"{column}"')
+    loaded = BIND_EXPRESSIONS["json"].format(read)
+    query = JSON_CHANGED.format(table=table, column=column, loaded=loaded)
+    ((changed,),) = _rows(cursor, query)
+    if changed:
+        msg = (
+            f"Can't dump Oracle JSON column {table}.{column}: {changed} of its "
+            "values have an object that a load reads as a value of another type, "
+            'like {"$oid": "..."}.'
+        )
+        raise NotImplementedError(msg)
 
 
 def _encode(kind, value):
