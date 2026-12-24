@@ -592,16 +592,16 @@ def _decode(kind, value):
     return value
 
 
-def _fetch_ddl(cursor, database, object_type, names, needs=None):
+def _fetch_ddl(cursor, database, object_type, names, read_needs=None):
     """Return the DDL of the objects of a type, in the order of their names.
 
     Oracle gives them in any order, and not always in the same one. A load
     creates them in the order of the dump, so with the order of Oracle the dump
     of a loaded database could be another file.
 
-    `needs` is a function that reads what each object of the schema needs.
-    With it, an object comes after the ones that it needs, and it is the order
-    of the names for the rest.
+    `names` is a query for the names of the objects. `read_needs` is a function
+    that reads what each object of the schema needs. With it, an object comes
+    after the ones that it needs, and it is the order of the names for the rest.
 
     A constraint with no name has the one that Oracle gave it. The statements
     of an object, and what is inside a statement, such as the constraints of a
@@ -615,43 +615,46 @@ def _fetch_ddl(cursor, database, object_type, names, needs=None):
         statements=statements,
     )
     parts = statements.getvalue().read().split("\0")[:-1]
+    # The statements of each object. An object is a name and a type, as in what
+    # the objects need: two objects of two types can have the same name.
     by_object = {}
     # The name of an object, and then a statement of it.
     for name, statement in zip(parts[::2], parts[1::2], strict=True):
         by_object.setdefault((name, object_type), []).append({"sql": statement.strip()})
     # One object has no order, so most schemas never read what theirs need.
-    needed = needs(cursor) if needs and len(by_object) > 1 else {}
+    needs = read_needs(cursor) if read_needs and len(by_object) > 1 else {}
     return [
         statement
-        for name in _in_order(by_object, needed)
+        for key in _in_order(by_object, needs)
         # What an object needs can be of another type, with no statement here.
-        for statement in by_object.get(name, ())
+        for statement in by_object.get(key, ())
     ]
 
 
-def _in_order(names, needs):
-    """Return the names in their order, each one after the ones that it needs.
+def _in_order(keys, needs):
+    """Return the keys in their order, each one after the ones that it needs.
 
-    What a name needs comes too, in its place, also when it is not one of the
-    names. In a circle no order is right: the one that closes it comes first.
+    `needs` has the keys that each key needs. What a key needs comes too, in
+    its place, also when it is not one of the keys. In a circle no order is
+    right: the one that closes it comes first.
     """
     ordered = []
     seen = set()
-    for name in sorted(names):
+    for first in sorted(keys):
         # A list and not a function that calls itself, which Python stops after
-        # a thousand calls. With each one, whether what it needs came already.
-        waiting = [(name, False)]
+        # a thousand calls. With each key, whether what it needs came already.
+        waiting = [(first, False)]
         while waiting:
-            node, after_its_needs = waiting.pop()
+            key, after_its_needs = waiting.pop()
             if after_its_needs:
-                ordered.append(node)
-            elif node not in seen:
-                seen.add(node)
-                waiting.append((node, True))
+                ordered.append(key)
+            elif key not in seen:
+                seen.add(key)
+                waiting.append((key, True))
                 # The last of the list is the next one: the first in the order.
                 waiting += [
                     (needed, False)
-                    for needed in sorted(needs.get(node, ()), reverse=True)
+                    for needed in sorted(needs.get(key, ()), reverse=True)
                 ]
     return ordered
 
