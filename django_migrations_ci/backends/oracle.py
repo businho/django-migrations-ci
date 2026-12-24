@@ -150,9 +150,16 @@ INDEXES = f"""
         WHERE c.index_name = i.index_name AND c.constraint_type IN ('P', 'U')
       )
 """
+VIEWS = "SELECT view_name FROM user_views"
+# The primary keys and unique constraints of the views, which a foreign key of
+# another view can need. The check and read only options are in the views.
+VIEW_CONSTRAINTS = f"""
+    SELECT constraint_name FROM user_constraints
+    WHERE constraint_type IN ('P', 'U') AND table_name IN ({VIEWS})
+"""
 FOREIGN_KEYS = f"""
     SELECT constraint_name FROM user_constraints
-    WHERE constraint_type = 'R' AND table_name IN ({TABLES})
+    WHERE constraint_type = 'R' AND table_name IN ({TABLES} UNION {VIEWS})
 """
 COLUMNS = f"""
     SELECT table_name, column_name, data_type FROM user_tab_cols
@@ -172,7 +179,6 @@ PLSQL_OBJECTS = """
     SELECT object_name FROM user_objects
     WHERE object_type = '{}' AND generated = 'N'
 """
-VIEWS = "SELECT view_name FROM user_views"
 TRIGGERS = """
     SELECT trigger_name FROM user_triggers WHERE trigger_name NOT LIKE 'BIN$%'
 """
@@ -204,7 +210,8 @@ BY_DEFAULT = ("BY DEFAULT", "NO")
 # DDL of all objects of a type: the name of an object and a statement of it,
 # for each statement, all of them ended by NUL characters. An object can have
 # more than one statement, and not all of them have its name.
-# One DBMS_METADATA.GET_DDL call for each object is too slow.
+# One handle for all of them: a DBMS_METADATA.GET_DDL call for each object is
+# slower.
 FETCH_DDL = """
 DECLARE
     handle NUMBER;
@@ -229,6 +236,10 @@ BEGIN
     IF :object_type = 'TABLE' THEN
         -- Foreign keys are created after the data.
         DBMS_METADATA.SET_TRANSFORM_PARAM(transform, 'REF_CONSTRAINTS', FALSE);
+    END IF;
+    IF :object_type = 'VIEW' THEN
+        -- Their constraints are created after all the views.
+        DBMS_METADATA.SET_TRANSFORM_PARAM(transform, 'CONSTRAINTS', FALSE);
     END IF;
     DBMS_LOB.CREATETEMPORARY(:statements, TRUE);
     LOOP
@@ -385,6 +396,9 @@ def _dump(cursor, database):
     compiled += ddl("VIEW", VIEWS)
     yield from compiled
     yield from ddl("INDEX", INDEXES)
+    # A view can have a foreign key to a view that is created after it, so the
+    # constraints of the views come after all of them.
+    yield from ddl("CONSTRAINT", VIEW_CONSTRAINTS)
     yield from ddl("REF_CONSTRAINT", FOREIGN_KEYS)
     # Triggers are created after the data, so they don't fire while loading.
     triggers = ddl("TRIGGER", TRIGGERS)
@@ -577,9 +591,13 @@ def _decode(kind, value):
 def _fetch_ddl(cursor, database, object_type, names):
     """Return the DDL of the objects of a type, in the order of their names.
 
-    Oracle gives them in any order, and not always in the same one. With an
-    order of its own, the dump of a database is the same file every time, and
-    so is the dump of a database that was loaded from it.
+    Oracle gives them in any order, and not always in the same one. A load
+    creates them in the order of the dump, so with the order of Oracle the dump
+    of a loaded database could be another file.
+
+    A constraint with no name has the one that Oracle gave it, and the
+    statements of an object, such as the constraints inside a table, stay in
+    the order that Oracle gives.
     """
     statements = cursor.var(database.DB_TYPE_CLOB)
     cursor.execute(

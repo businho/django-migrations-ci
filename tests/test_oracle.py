@@ -1174,10 +1174,14 @@ def test_dump_and_load_objects_of_each_type(tmp_path):
 
 
 def test_dump_of_the_same_objects_created_in_another_order(tmp_path):
-    """A dump is the same file for the same objects, however they were created.
+    """Objects created in another order are in the same order in a dump.
 
     A load creates the objects in the order of the dump. With the order that
     Oracle gives, the dump of a loaded database could be another file.
+
+    Each object here has a name of its own. A constraint with no name is in the
+    order of the name that Oracle gave it, and the constraints inside the
+    statement of a table are in the order that Oracle gives.
     """
     connection = connections["default"]
     orders = {
@@ -1268,3 +1272,117 @@ def test_load_objects_that_need_others_of_later_names(tmp_path):
                 FROM item
             """
             assert _query(cursor, values) == [("first, second", 1, 2)]
+
+
+# How Oracle validates a constraint of a view, and whether it relies on it.
+NOT_RELIED = ("NOT VALIDATED", None)
+
+
+def test_dump_and_load_views_with_constraints(tmp_path):
+    """A view can have a foreign key to a view that a load creates after it.
+
+    The constraints of the views are in a dump after all the views, as the
+    foreign keys of the tables are after all the tables.
+    """
+    connection = connections["default"]
+    # A name that Oracle gave is another one in another database.
+    constraints = """
+        SELECT c.table_name, c.constraint_type,
+               CASE c.generated WHEN 'USER NAME' THEN c.constraint_name END,
+               c.status, c.validated, c.rely, r.table_name
+        FROM user_constraints c
+        LEFT JOIN user_constraints r ON r.constraint_name = c.r_constraint_name
+        WHERE c.table_name IN (SELECT view_name FROM user_views)
+        ORDER BY c.table_name, c.constraint_type, 3, r.table_name
+    """
+    views = """
+        SELECT object_name, status FROM user_objects
+        WHERE object_type = 'VIEW' ORDER BY object_name
+    """
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            _execute(
+                cursor,
+                "CREATE TABLE owner (id NUMBER PRIMARY KEY, name NVARCHAR2(10))",
+                "CREATE TABLE item (id NUMBER PRIMARY KEY, owner_id NUMBER)",
+                # The view with the foreign keys is created first, and it has
+                # the first name.
+                "CREATE VIEW a_items AS SELECT id, owner_id FROM item",
+                "CREATE VIEW z_owners AS SELECT id, name FROM owner",
+                """
+                ALTER VIEW z_owners ADD CONSTRAINT z_owners_pk
+                PRIMARY KEY (id) RELY DISABLE NOVALIDATE
+                """,
+                "ALTER VIEW z_owners ADD UNIQUE (name) DISABLE NOVALIDATE",
+                """
+                ALTER VIEW a_items ADD CONSTRAINT a_items_view_fk
+                FOREIGN KEY (owner_id) REFERENCES z_owners (id) DISABLE NOVALIDATE
+                """,
+                """
+                ALTER VIEW a_items ADD CONSTRAINT a_items_table_fk
+                FOREIGN KEY (owner_id) REFERENCES owner (id) DISABLE NOVALIDATE
+                """,
+                # A view of a later view: it is invalid when its primary key
+                # is added.
+                "CREATE VIEW m_names AS SELECT id, name FROM z_owners",
+                """
+                ALTER VIEW m_names ADD CONSTRAINT m_names_pk
+                PRIMARY KEY (id) DISABLE NOVALIDATE
+                """,
+                # These two are not constraints to add: they are in the view.
+                """
+                CREATE VIEW checked AS SELECT id, name FROM owner WHERE id > 0
+                WITH CHECK OPTION CONSTRAINT checked_ck
+                """,
+                """
+                CREATE VIEW read_only AS SELECT id FROM owner
+                WITH READ ONLY CONSTRAINT read_only_ro
+                """,
+            )
+            before = _query(cursor, constraints)
+            assert before == [
+                ("A_ITEMS", "R", "A_ITEMS_TABLE_FK", "DISABLED", *NOT_RELIED, "OWNER"),
+                (
+                    "A_ITEMS",
+                    "R",
+                    "A_ITEMS_VIEW_FK",
+                    "DISABLED",
+                    *NOT_RELIED,
+                    "Z_OWNERS",
+                ),
+                ("CHECKED", "V", "CHECKED_CK", "ENABLED", *NOT_RELIED, None),
+                ("M_NAMES", "P", "M_NAMES_PK", "DISABLED", *NOT_RELIED, None),
+                ("READ_ONLY", "O", "READ_ONLY_RO", "ENABLED", *NOT_RELIED, None),
+                (
+                    "Z_OWNERS",
+                    "P",
+                    "Z_OWNERS_PK",
+                    "DISABLED",
+                    "NOT VALIDATED",
+                    "RELY",
+                    None,
+                ),
+                ("Z_OWNERS", "U", None, "DISABLED", *NOT_RELIED, None),
+            ]
+        oracle.dump(connection, tmp_path / "dump")
+
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        oracle.load(connection, (tmp_path / "dump").read_text())
+        oracle.dump(connection, tmp_path / "dump_again")
+        with connection.connection.cursor() as cursor:
+            assert _query(cursor, constraints) == before
+            assert _query(cursor, views) == [
+                ("A_ITEMS", "VALID"),
+                ("CHECKED", "VALID"),
+                ("M_NAMES", "VALID"),
+                ("READ_ONLY", "VALID"),
+                ("Z_OWNERS", "VALID"),
+            ]
+            # The check of the view is still there.
+            with pytest.raises(connection.Database.DatabaseError, match="ORA-01402"):
+                cursor.execute("INSERT INTO checked VALUES (-1, 'no')")
+
+    assert (tmp_path / "dump_again").read_text() == (tmp_path / "dump").read_text()

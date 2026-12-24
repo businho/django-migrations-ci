@@ -316,7 +316,7 @@ class DdlCursor:
         self.calls.append((sql, binds))
 
 
-def test_fetch_ddl_in_the_order_of_the_names():
+def test_fetch_ddl_sorts_the_objects_by_name():
     """Oracle gives the objects of a type in any order: a dump has its own."""
     # The name of an object before each of its statements.
     cursor = DdlCursor(
