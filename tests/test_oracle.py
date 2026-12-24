@@ -1581,10 +1581,14 @@ JSON_NESTED = f"""
     )
 """
 INSERT_JSON = "INSERT INTO doc VALUES ({}, {})"
-# The type of each value, of what is inside the object, and its text.
+# The type of each value and of what is inside the object, and its text: how
+# long it is and how it starts. Not the text as a CLOB: Oracle 21c only keeps
+# that one until the next fetch.
 JSON_STATE = """
     SELECT id, JSON_VALUE(data, '$.type()'), JSON_VALUE(data, '$.d.type()'),
-           JSON_VALUE(data, '$.l[0].type()'), JSON_SERIALIZE(data RETURNING CLOB)
+           JSON_VALUE(data, '$.l[0].type()'),
+           DBMS_LOB.GETLENGTH(JSON_SERIALIZE(data RETURNING CLOB)),
+           JSON_SERIALIZE(data RETURNING VARCHAR2(4000) TRUNCATE)
     FROM doc ORDER BY id
 """
 
@@ -1614,12 +1618,13 @@ def test_dump_and_load_json_values(tmp_path):
         connection.connection.commit()
         oracle.dump(connection, tmp_path / "dump")
 
-    assert [tuple(kinds) for _, *kinds, _ in before] == [
+    assert [tuple(kinds) for _, *kinds, _, _ in before] == [
         ("object", "date", "double"),
         *((kind, None, None) for _, kind in values),
     ]
-    assert before[3][4] == before[8][4] == '"2020-02-29T00:00:00"'
-    assert len(before[0][4]) > 8000
+    # The string and the date have the same text.
+    assert before[3][5] == before[8][5] == '"2020-02-29T00:00:00"'
+    assert before[0][4] > 8000
 
     django.create_test_db(connection, verbosity=0)
     with django.test_db(connection):
