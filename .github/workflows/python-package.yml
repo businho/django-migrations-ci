@@ -175,6 +175,52 @@ jobs:
         python -m pip install tox
         tox -e py314-djlatest-mysql
 
+  oracle:
+    # Oracle Database Free is in the build job. This is the release before it.
+    # Oracle 19c, the oldest release that Django supports, has no job.
+    name: Oracle 21
+    runs-on: ubuntu-latest
+    # It takes about 13 minutes.
+    timeout-minutes: 60
+
+    services:
+      oracle:
+        image: gvenzl/oracle-xe:21-slim-faststart
+        env:
+          ORACLE_PASSWORD: oracle
+        ports:
+          - 1521:1521
+        options: >-
+          --health-cmd "healthcheck.sh"
+          --health-interval 20s
+          --health-timeout 10s
+          --health-retries 20
+          --health-start-period 60s
+
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+    - uses: actions/setup-python@v7
+      with:
+        python-version: "3.14"
+    - name: Show the release of the server
+      # In the log, and the job fails when it is another release.
+      env:
+        CONTAINER: ${{ job.services.oracle.id }}
+      run: |
+        echo 'SELECT banner FROM v$version;' \
+          | docker exec -i "$CONTAINER" sqlplus -S system/oracle@//localhost/XEPDB1 \
+          | tee "$RUNNER_TEMP/banner.txt"
+        grep "Oracle Database 21c" "$RUNNER_TEMP/banner.txt"
+    - name: Test with tox
+      env:
+        # The database that this image creates: the tests look for FREEPDB1.
+        ORACLE_SERVICE: XEPDB1
+      run: |
+        python -m pip install tox
+        tox -e py314-djlatest-oracle
+
   explore:
     # The other runs try the same generated examples every time, and this one
     # tries new ones: it looks for bugs that no test has found yet.
