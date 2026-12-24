@@ -148,15 +148,13 @@ EXTENDED_JSON = "JSON({} EXTENDED)"
 # of the Extended JSON of MongoDB. The plain text keeps that object and the
 # extended text a date, and none of them a value with both. Oracle 23 reads the
 # extended text of a vector of bits as an object. JSON_EQUAL and not a
-# comparison of the texts: a load can give the keys of an object in another
-# order, and it is the same value. The ROWID of an index-organized table is no
-# ROWID for ROWIDTOCHAR.
+# comparison of texts: a load can give the keys of an object in another order,
+# and it is the same value. It has the values and not their texts: for Oracle
+# 21c a text with only a date or a number is no JSON there. The ROWID of an
+# index-organized table is no ROWID for ROWIDTOCHAR.
 JSON_CHANGED = """
     SELECT COUNT(*), MIN('' || ROWID) FROM "{table}"
-    WHERE {typed} <> 0 AND NOT JSON_EQUAL(
-        JSON_SERIALIZE("{column}" RETURNING CLOB),
-        JSON_SERIALIZE({loaded} RETURNING CLOB)
-    )
+    WHERE {typed} <> 0 AND NOT JSON_EQUAL("{column}", {loaded})
 """
 
 # The test user of Django, for a cursor of Django.
