@@ -152,14 +152,16 @@ INDEXES = f"""
 """
 VIEWS = "SELECT view_name FROM user_views"
 # The primary keys and unique constraints of the views, which a foreign key of
-# another view can need. The check and read only options are in the views.
+# another view can need. A view has its check and read only options in its own
+# statement: DBMS_METADATA gives no other statement for them.
 VIEW_CONSTRAINTS = f"""
     SELECT constraint_name FROM user_constraints
     WHERE constraint_type IN ('P', 'U') AND table_name IN ({VIEWS})
 """
+# UNION ALL: with UNION, DBMS_METADATA takes longer to find them.
 FOREIGN_KEYS = f"""
     SELECT constraint_name FROM user_constraints
-    WHERE constraint_type = 'R' AND table_name IN ({TABLES} UNION {VIEWS})
+    WHERE constraint_type = 'R' AND table_name IN ({TABLES} UNION ALL {VIEWS})
 """
 COLUMNS = f"""
     SELECT table_name, column_name, data_type FROM user_tab_cols
@@ -595,9 +597,9 @@ def _fetch_ddl(cursor, database, object_type, names):
     creates them in the order of the dump, so with the order of Oracle the dump
     of a loaded database could be another file.
 
-    A constraint with no name has the one that Oracle gave it, and the
-    statements of an object, such as the constraints inside a table, stay in
-    the order that Oracle gives.
+    A constraint with no name has the one that Oracle gave it. The statements
+    of an object, and what is inside a statement, such as the constraints of a
+    table, stay in the order that Oracle gives.
     """
     statements = cursor.var(database.DB_TYPE_CLOB)
     cursor.execute(

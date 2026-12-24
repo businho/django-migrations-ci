@@ -410,8 +410,9 @@ def test_fetch_ddl_keeps_the_statements_of_an_object_together(connection, cursor
     ]
 
 
-# Objects of each type that a dump asks Oracle for. In each list, the first
-# one that is created has the last name, and no object needs another one.
+# Objects of each type that a dump asks Oracle for, and constraints of views.
+# In each list, the first one that is created has the last name, and no object
+# needs another one of the list.
 ANY_ORDER = [
     [
         """
@@ -492,6 +493,15 @@ ANY_ORDER = [
             FUNCTION two RETURN NUMBER IS BEGIN RETURN 2; END;
         END;
         """,
+        # The constraint with the last name is of the view with the first one.
+        """
+        ALTER VIEW a_names ADD CONSTRAINT z_names_key
+        UNIQUE (name) DISABLE NOVALIDATE
+        """,
+        """
+        ALTER VIEW z_notes ADD CONSTRAINT a_notes_key
+        UNIQUE (note) DISABLE NOVALIDATE
+        """,
     ],
 ]
 # Rows for those tables, after their triggers and before the next dump.
@@ -561,14 +571,25 @@ def test_fetch_ddl_in_the_order_of_the_names():
                 ("CREATE", "M_TEXT"),
                 ("CREATE", "Z_NOTE"),
             ]
-            # The first name of each one is the table.
-            foreign_keys = oracle._fetch_ddl(
-                cursor, connection.Database, "REF_CONSTRAINT", oracle.FOREIGN_KEYS
-            )
-            assert [
-                re.search(r'CONSTRAINT "(\w+)"', statement["sql"]).group(1)
-                for statement in foreign_keys
-            ] == ["A_OTHER_FK", "Z_OWNER_FK"]
+
+            # The first name of each of these is the table, or the view.
+            def constraints(object_type, names):
+                statements = oracle._fetch_ddl(
+                    cursor, connection.Database, object_type, names
+                )
+                return [
+                    re.search(r'CONSTRAINT "(\w+)"', statement["sql"]).group(1)
+                    for statement in statements
+                ]
+
+            assert constraints("CONSTRAINT", oracle.VIEW_CONSTRAINTS) == [
+                "A_NOTES_KEY",
+                "Z_NAMES_KEY",
+            ]
+            assert constraints("REF_CONSTRAINT", oracle.FOREIGN_KEYS) == [
+                "A_OTHER_FK",
+                "Z_OWNER_FK",
+            ]
             assert ddl("TRIGGER", oracle.TRIGGERS) == [
                 ("CREATE", "A_UPPER"),
                 ("ALTER", "A_UPPER"),
@@ -1201,9 +1222,10 @@ def test_dump_of_the_same_objects_created_in_another_order(tmp_path):
 
     dump = (tmp_path / "dump").read_text()
     assert (tmp_path / "dump_again").read_text() == dump
-    # The 28 objects, the second statement of the 2 triggers, the rows of the 3
-    # tables, an identity, the 2 comments and the compile.
-    assert dump.count("\n") == 37
+    # The 28 objects, the second statement of the 2 triggers, the 2 constraints
+    # of the views, the rows of the 3 tables, an identity, the 2 comments and
+    # the compile.
+    assert dump.count("\n") == 39
 
 
 def test_load_objects_that_need_others_of_later_names(tmp_path):
