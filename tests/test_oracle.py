@@ -1638,7 +1638,7 @@ def test_dump_and_load_json_values(tmp_path):
 
 
 # A string of a number of characters: its text has two more, the quotes.
-JSON_STRING = "JSON_SCALAR(RPAD(TO_CLOB('{}'), {}, '{}'))"
+JSON_STRING = "JSON(TO_CLOB('\"') || RPAD(TO_CLOB('{}'), {}, '{}') || '\"')"
 LONG_JSON_VALUES = [
     ("JSON('1')", "JSON('2')"),
     # The longest text that is a VARCHAR2 for a bind: 32767 bytes.
@@ -1658,9 +1658,9 @@ LONG_JSON_VALUES = [
     ),
 ]
 INSERT_LONG_JSON = "INSERT INTO doc VALUES ({}, {}, {})"
+# How long the text of each value is, and the types of the date and of the others.
 LONG_JSON_STATE = """
     SELECT id, DBMS_LOB.GETLENGTH(JSON_SERIALIZE(data RETURNING CLOB)),
-           LENGTHB(JSON_SERIALIZE(more RETURNING VARCHAR2(4000) TRUNCATE)),
            DBMS_LOB.GETLENGTH(JSON_SERIALIZE(more RETURNING CLOB)),
            JSON_VALUE(data, '$.d.type()'), JSON_VALUE(more, '$.type()')
     FROM doc ORDER BY id
@@ -1687,13 +1687,13 @@ def test_dump_and_load_json_values_with_a_long_text(tmp_path):
         oracle.dump(connection, tmp_path / "dump")
 
     assert before == [
-        (1, 1, 1, 1, None, "number"),
-        (2, 32767, None, None, None, None),
-        (3, 32768, 1, 1, None, "number"),
+        (1, 1, 1, None, "number"),
+        (2, 32767, None, None, None),
+        (3, 32768, 1, None, "number"),
         # Two bytes for each of its 16383 letters.
-        (4, None, 4000, 16385, None, "string"),
-        (5, 1, 1, 1, None, "number"),
-        (6, 100034, 21, 21, "date", "date"),
+        (4, None, 16385, None, "string"),
+        (5, 1, 1, None, "number"),
+        (6, 100034, 21, "date", "date"),
     ]
 
     django.create_test_db(connection, verbosity=0)
@@ -1705,6 +1705,44 @@ def test_dump_and_load_json_values_with_a_long_text(tmp_path):
         oracle.dump(connection, tmp_path / "again")
 
     assert (tmp_path / "again").read_bytes() == (tmp_path / "dump").read_bytes()
+
+
+def test_dump_json_values_that_oracle_frees_at_the_next_fetch(tmp_path, monkeypatch):
+    """The text of a JSON value is read before the next fetch of rows.
+
+    Oracle 21c frees it then. Oracle 23 only does it when asked, with VALUE.
+    """
+    connection = connections["default"]
+    if connection.oracle_version < (23,):
+        pytest.skip("Oracle has no VALUE for the LOB of a JSON function before 23.")
+    monkeypatch.setitem(
+        oracle.SELECT_EXPRESSIONS,
+        "json",
+        "JSON_SERIALIZE({} RETURNING CLOB VALUE EXTENDED)",
+    )
+    # More than a batch, and more than the rows that come with a statement.
+    monkeypatch.setattr(oracle, "BATCH_SIZE", 3)
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            _execute(
+                cursor,
+                "CREATE TABLE doc (id NUMBER PRIMARY KEY, data JSON)",
+                *(
+                    INSERT_JSON.format(number, f"JSON('{number}')")
+                    for number in range(7)
+                ),
+            )
+        connection.connection.commit()
+        oracle.dump(connection, tmp_path / "dump")
+
+    rows = [
+        row
+        for line in (tmp_path / "dump").read_text().splitlines()
+        for row in json.loads(line).get("rows", [])
+    ]
+    assert rows == [[number, str(number)] for number in range(7)]
 
 
 def test_dump_and_load_boolean_values(tmp_path):

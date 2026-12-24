@@ -464,6 +464,10 @@ def _dump_rows(cursor, table, columns, primary_key, identity_columns):
 
     with cursor.connection.cursor() as data_cursor:
         data_cursor.arraysize = BATCH_SIZE
+        # The first rows come with the others of their batch, not with the
+        # statement: a batch is one round trip. Oracle 21c frees the text of a
+        # JSON value at the next fetch of rows, so it is read before it.
+        data_cursor.prefetchrows = BATCH_SIZE
         data_cursor.execute(query)
         rows = data_cursor.fetchmany()
         if not rows:

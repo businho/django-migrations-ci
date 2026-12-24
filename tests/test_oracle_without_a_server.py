@@ -577,6 +577,25 @@ def test_dump_rows_with_a_value_for_no_column():
         list(statements)
 
 
+def test_dump_rows_reads_a_batch_in_one_round_trip():
+    """The first rows come with the others of their batch, not with the statement."""
+    data_cursor = DataCursor([("1",)])
+    sizes = []
+
+    def execute(_sql):
+        sizes.append((data_cursor.arraysize, data_cursor.prefetchrows))
+
+    data_cursor.execute = execute
+    connection = SimpleNamespace(cursor=lambda: contextlib.nullcontext(data_cursor))
+
+    statements = oracle._dump_rows(
+        SimpleNamespace(connection=connection), "T", [("ID", "NUMBER")], ["ID"], []
+    )
+
+    assert len(list(statements)) == 1
+    assert sizes == [(oracle.BATCH_SIZE, oracle.BATCH_SIZE)]
+
+
 class JsonCursor(Cursor):
     """A cursor of a table with JSON columns: its answers, and the rows it reads."""
 
