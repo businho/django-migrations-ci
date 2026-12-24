@@ -12,6 +12,7 @@ as the test user.
 """
 
 import decimal
+import itertools
 import json
 import re
 from contextlib import contextmanager
@@ -86,8 +87,8 @@ KINDS = {
 # formats them wrong.
 # A value of the JSON type can have a type that JSON text has not, such as a
 # date or a double. The extended text has an object in its place, like
-# {"$oracleDate": "2020-02-29T00:00:00"}, and the plain text a string. Without
-# such a value the two texts are the same.
+# {"$oracleDate": "2020-02-29T00:00:00"}, and the plain text a string, or a
+# number for a double. Without such a value the two texts are the same.
 SELECT_EXPRESSIONS = {
     "blob": "TO_BLOB({})",
     "clob": "TO_CLOB({})",
@@ -119,10 +120,13 @@ INPUT_SIZES = {
     "nclob": "DB_TYPE_NCLOB",
 }
 # The bytes of the longest text of a JSON value that is bound as a text: a
-# longer one is a temporary LOB. The bind is of the JSON function, where a text
-# of more than 32767 bytes fails (ORA-01461), and one of more than 8191 after a
-# long LOB of its statement (ORA-24816, which names 4000 bytes).
-MAX_JSON_TEXT = 4000
+# longer one is a temporary LOB. The text is a bind of the JSON function, which
+# takes 32767 bytes (ORA-01461 for more). It takes 8191 bytes when a row of the
+# statement has 8192 bytes or more for a LOB column before it (ORA-24816), as
+# measured on Oracle 23.26. For a table with a LOB column the limit is half of
+# that, the figure in the cause that Oracle gives for the error.
+MAX_JSON_TEXT = 32767
+MAX_JSON_TEXT_WITH_A_LOB = 4000
 # python-oracledb 26 binds empty LOBs as nulls, so they are created in SQL.
 EMPTY_LOB_EXPRESSIONS = {
     "blob": "COALESCE(TO_BLOB({}), EMPTY_BLOB())",
@@ -138,19 +142,21 @@ JSON_TYPED = (
     "JSON_SERIALIZE({0} RETURNING CLOB EXTENDED))"
 )
 EXTENDED_JSON = "JSON({} EXTENDED)"
-# How many values of a JSON column no text keeps, and the row of one of them.
-# Oracle reads every object of the extended form as a value of its type, also
-# one that is an object in the table, like the {"$oid": "..."} of the Extended
-# JSON of MongoDB. The plain text keeps that object and the extended text a
-# date, and none of them a value with both. Oracle 23 reads the extended text
-# of a vector of bits as an object. The ROWID of an index-organized table is no
+# How many values of a JSON column are another value after a load, and the row
+# of one of them. Oracle reads every object of the extended form as a value of
+# its type, also one that is an object in the table, like the {"$oid": "..."}
+# of the Extended JSON of MongoDB. The plain text keeps that object and the
+# extended text a date, and none of them a value with both. Oracle 23 reads the
+# extended text of a vector of bits as an object. JSON_EQUAL and not a
+# comparison of the texts: a load can give the keys of an object in another
+# order, and it is the same value. The ROWID of an index-organized table is no
 # ROWID for ROWIDTOCHAR.
 JSON_CHANGED = """
     SELECT COUNT(*), MIN('' || ROWID) FROM "{table}"
-    WHERE {typed} <> 0 AND DBMS_LOB.COMPARE(
+    WHERE {typed} <> 0 AND NOT JSON_EQUAL(
         JSON_SERIALIZE("{column}" RETURNING CLOB),
         JSON_SERIALIZE({loaded} RETURNING CLOB)
-    ) <> 0
+    )
 """
 
 # The test user of Django, for a cursor of Django.
@@ -492,10 +498,10 @@ def _dump_rows(cursor, table, columns, primary_key, identity_columns):
 
     with cursor.connection.cursor() as data_cursor:
         data_cursor.arraysize = BATCH_SIZE
-        # A batch of rows is one round trip: the first batch comes with the
-        # statement. By default two rows come with it and the others of their
-        # batch in a fetch, and Oracle 21c frees the text of a JSON value at
-        # the next fetch of rows: before those two were read.
+        # The rows of a batch come in one round trip, the first batch with
+        # the statement. By default two rows come with it and the others of
+        # their batch in a fetch, and Oracle 21c frees the text of a JSON
+        # value at the next fetch of rows: before those two were read.
         data_cursor.prefetchrows = BATCH_SIZE
         data_cursor.execute(query)
         rows = data_cursor.fetchmany()
@@ -640,7 +646,11 @@ def _column_kind(table, column, data_type):
 
 
 def _check_json(cursor, table, column):
-    """Stop the dump of a JSON column with a value that no text keeps."""
+    """Stop the dump of a JSON column with a value that a load would change.
+
+    Oracle says which ones. It doesn't say it for the region of a time zone,
+    which is its offset after a load.
+    """
     name = f'"{column}"'
     query = JSON_CHANGED.format(
         table=table,
@@ -673,27 +683,36 @@ def _encode(kind, value):
 
 
 def _batches(connection, kinds, rows):
-    """Give the rows for each statement of a load.
+    """Give the rows for each statement of a load, in the order that they have.
 
     The text of a JSON value is a bind of the JSON function, which takes a
     short text and not every long one. A temporary LOB works for every length,
     with two more round trips to create it. A bind is a LOB in all the rows of
-    a statement or in none, so the rows with a long text go in a statement of
-    their own, with a LOB for each of their JSON values.
+    a statement or in none, so the rows with a long text that come one after
+    the other go in a statement of their own, with a LOB for each of their
+    JSON values.
     """
     texts = [position for position, kind in enumerate(kinds) if kind == "json"]
-    batches = {False: [], True: []}
-    for row in rows:
-        long = any(
-            row[position] is not None and len(row[position].encode()) > MAX_JSON_TEXT
+    # The kinds of the LOB columns are the ones that can have an empty LOB.
+    if any(kind in EMPTY_LOB_EXPRESSIONS for kind in kinds):
+        limit = MAX_JSON_TEXT_WITH_A_LOB
+    else:
+        limit = MAX_JSON_TEXT
+
+    def has_long_text(row):
+        return any(
+            row[position] is not None and len(row[position].encode()) > limit
             for position in texts
         )
+
+    for long, group in itertools.groupby(rows, has_long_text):
+        batch = list(group)
         if long:
-            for position in texts:
-                if row[position] is not None:
-                    row[position] = _lob(connection, row[position])
-        batches[long].append(row)
-    return [batch for batch in batches.values() if batch]
+            for row in batch:
+                for position in texts:
+                    if row[position] is not None:
+                        row[position] = _lob(connection, row[position])
+        yield batch
 
 
 def _lob(connection, text):

@@ -1545,7 +1545,7 @@ def test_dump_and_load_views_that_need_other_views(tmp_path):
 
 # For a column of the JSON type: the first release of Oracle with the value, an
 # expression for it and the type that Oracle says it has. The types after the
-# first seven are not in the JSON text: there a date is a string.
+# first eight are not in the JSON text: there a date is a string.
 JSON_VALUES = [
     (21, """JSON('{"a": [1, 2.5, null, true], "s": "x''y ç 🚌"}')""", "object"),
     (21, "JSON('12345678901234567890123456789.0123456789')", "number"),
@@ -1555,6 +1555,8 @@ JSON_VALUES = [
     # Objects that only look like the ones of the extended text of Oracle.
     (21, """JSON('{"$oracleDate": "not a date"}')""", "object"),
     (21, """JSON('{"$gt": 5}')""", "object"),
+    # An object that Oracle reads as a number from an extended text.
+    (21, """JSON('{"$numberInt": "5"}')""", "object"),
     (21, "JSON_SCALAR(DATE '2020-02-29')", "date"),
     (21, "JSON_SCALAR(TIMESTAMP '2020-02-29 23:59:59.123456789')", "timestamp"),
     (21, "JSON_SCALAR(HEXTORAW('00FF'))", "binary"),
@@ -1569,8 +1571,6 @@ JSON_VALUES = [
         "JSON_SCALAR(TIMESTAMP '2020-02-29 23:59:59.5 -03:00')",
         "timestamp with time zone",
     ),
-    # An object that Oracle reads as a number from an extended text.
-    (21, """JSON('{"$numberInt": "5"}')""", "object"),
 ]
 # A date and a double inside an object and an array, and a text that takes more
 # than a VARCHAR2 can have.
@@ -1625,7 +1625,7 @@ def test_dump_and_load_json_values(tmp_path):
         *((kind, None, None) for _, kind in values),
     ]
     # The string and the date have the same text.
-    assert before[3][5] == before[8][5] == '"2020-02-29T00:00:00"'
+    assert before[3][5] == before[9][5] == '"2020-02-29T00:00:00"'
     assert before[0][4] > 8000
 
     django.create_test_db(connection, verbosity=0)
@@ -1676,6 +1676,142 @@ def test_dump_and_load_json_objects_of_the_extended_form(tmp_path):
             assert _query(cursor, JSON_STATE) == before
 
     assert (tmp_path / "dump_again").read_text() == (tmp_path / "dump").read_text()
+
+
+# Eleven keys: Oracle gives the keys of an object of more than ten in an order
+# of its own when it reads the object from a text. python-oracledb writes them
+# in the order of the dict.
+JSON_KEYS = [
+    "id",
+    "name",
+    "created",
+    "tags",
+    "price",
+    "status",
+    "owner",
+    "email",
+    "total",
+    "items",
+    "notes",
+]
+
+
+def test_dump_and_load_a_json_value_written_by_the_driver(tmp_path):
+    """A dict with a datetime, which python-oracledb binds as a JSON value.
+
+    A load reads its keys in another order, and it is the same value.
+    """
+    connection = connections["default"]
+    document = {
+        **dict.fromkeys(JSON_KEYS, 1),
+        "created": dt.datetime.fromisoformat("2020-02-29T12:00:00"),
+    }
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            cursor.execute("CREATE TABLE doc (id NUMBER PRIMARY KEY, data JSON)")
+            cursor.setinputsizes(None, connection.Database.DB_TYPE_JSON)
+            cursor.execute("INSERT INTO doc VALUES (:1, :2)", [1, document])
+            ((before,),) = _query(cursor, "SELECT JSON_SERIALIZE(data) FROM doc")
+        connection.connection.commit()
+        oracle.dump(connection, tmp_path / "dump")
+
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        oracle.load(connection, (tmp_path / "dump").read_text())
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            ((loaded, after),) = _query(
+                cursor, "SELECT data, JSON_SERIALIZE(data) FROM doc"
+            )
+
+    assert loaded == document
+    # The keys are in another order after the load, or the test shows nothing.
+    assert list(json.loads(before)) == JSON_KEYS
+    assert list(json.loads(after)) != JSON_KEYS
+
+
+def test_dump_and_load_a_json_date_after_a_long_text(tmp_path):
+    """The only value with a type comes after more text than a VARCHAR2 has."""
+    connection = connections["default"]
+    kinds = "SELECT JSON_VALUE(data, '$[1].type()') FROM doc"
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            _execute(
+                cursor,
+                "CREATE TABLE doc (id NUMBER PRIMARY KEY, data JSON)",
+                """
+                INSERT INTO doc VALUES (
+                    1,
+                    JSON_ARRAY(
+                        RPAD(TO_CLOB('x'), 40000, 'x'), JSON_SCALAR(DATE '2020-02-29')
+                        RETURNING JSON
+                    )
+                )
+                """,
+            )
+            assert _query(cursor, kinds) == [("date",)]
+        connection.connection.commit()
+        oracle.dump(connection, tmp_path / "dump")
+
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        oracle.load(connection, (tmp_path / "dump").read_text())
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            assert _query(cursor, kinds) == [("date",)]
+
+
+# The type of a timestamp, and its moment with the name of its time zone.
+JSON_TIME_ZONE = """
+    SELECT JSON_VALUE(data, '$.type()'),
+           TO_CHAR(
+               JSON_VALUE(data, '$' RETURNING TIMESTAMP WITH TIME ZONE),
+               'YYYY-MM-DD HH24:MI TZR'
+           )
+    FROM doc
+"""
+
+
+def test_dump_and_load_a_json_timestamp_with_a_region(tmp_path):
+    """The region of a time zone is its offset after a load: a known exception.
+
+    The texts that Oracle makes of the value have the offset only, and Oracle
+    says that the value of a load is the same one.
+    """
+    connection = connections["default"]
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        connection.ensure_connection()
+        if connection.oracle_version < (23,):
+            pytest.skip("Oracle has no JSON timestamp with a time zone before 23.")
+        with connection.connection.cursor() as cursor:
+            _execute(
+                cursor,
+                "CREATE TABLE doc (id NUMBER PRIMARY KEY, data JSON)",
+                """
+                INSERT INTO doc VALUES (
+                    1, JSON_SCALAR(TIMESTAMP '2020-07-01 12:00:00 Europe/Lisbon')
+                )
+                """,
+            )
+            before = _query(cursor, JSON_TIME_ZONE)
+        connection.connection.commit()
+        oracle.dump(connection, tmp_path / "dump")
+
+    assert before == [("timestamp with time zone", "2020-07-01 12:00 EUROPE/LISBON")]
+
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        oracle.load(connection, (tmp_path / "dump").read_text())
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            assert _query(cursor, JSON_TIME_ZONE) == [
+                ("timestamp with time zone", "2020-07-01 12:00 +01:00")
+            ]
 
 
 # A string of a number of characters: its text has two more, the quotes.
@@ -1744,6 +1880,40 @@ def test_dump_and_load_json_values_with_a_long_text(tmp_path):
         with connection.connection.cursor() as cursor:
             assert _query(cursor, LONG_JSON_STATE) == before
         oracle.dump(connection, tmp_path / "again")
+
+    assert (tmp_path / "again").read_bytes() == (tmp_path / "dump").read_bytes()
+
+
+INSERT_KEYLESS = "INSERT INTO keyless VALUES (2, {})"
+
+
+def test_load_json_values_with_a_long_text_in_the_order_of_the_dump(tmp_path):
+    """The row with a long text stays between the others.
+
+    A table with no primary key is dumped in the order that its rows have.
+    """
+    connection = connections["default"]
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            _execute(
+                cursor,
+                "CREATE TABLE keyless (n NUMBER, data JSON)",
+                "INSERT INTO keyless VALUES (1, JSON('1'))",
+                INSERT_KEYLESS.format(JSON_STRING.format("x", 32766, "x")),
+                "INSERT INTO keyless VALUES (3, JSON('3'))",
+            )
+        connection.connection.commit()
+        oracle.dump(connection, tmp_path / "dump")
+
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        oracle.load(connection, (tmp_path / "dump").read_text())
+        oracle.dump(connection, tmp_path / "again")
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            assert _query(cursor, "SELECT n FROM keyless") == [(1,), (2,), (3,)]
 
     assert (tmp_path / "again").read_bytes() == (tmp_path / "dump").read_bytes()
 
@@ -1918,6 +2088,15 @@ JSON_WITH_A_DATE = (
 )
 
 
+# What the dump says of a column with values that a load would change.
+JSON_CHANGED_MESSAGE = (
+    "Can't dump Oracle JSON column DOC.DATA: a load would change {} of its values, "
+    "like the one of the row with ROWID {}. Such a value has a type that JSON "
+    "text has not, like a date, and Oracle reads its extended text as another "
+    'value: it has a vector of bits, or also an object like {{"$oid": "..."}}.'
+)
+
+
 @pytest.mark.parametrize(
     ("since", "expression"),
     [
@@ -1940,7 +2119,7 @@ JSON_WITH_A_DATE = (
         ((23, 5), "JSON_SCALAR(TO_VECTOR('[1, 0, 255]', 24, BINARY))"),
     ],
 )
-def test_dump_a_json_value_that_no_text_keeps(
+def test_dump_a_json_value_that_a_load_would_change(
     connection, cursor, tmp_path, since, expression
 ):
     """The dump stops: its cache would have another value in the place."""
@@ -1959,13 +2138,25 @@ def test_dump_a_json_value_that_no_text_keeps(
     ((rowid,),) = _query(cursor, "SELECT MIN('' || ROWID) FROM doc WHERE id > 2")
 
     with pytest.raises(
-        NotImplementedError,
-        match=re.escape(
-            "Can't dump Oracle JSON column DOC.DATA: a load would change 2 of its "
-            f"values, like the one of the row with ROWID {rowid}. Such a value has "
-            "a type that JSON text has not, like a date, and Oracle reads its "
-            "extended text as another value: it has a vector of bits, or also an "
-            'object like {"$oid": "..."}.'
+        NotImplementedError, match=re.escape(JSON_CHANGED_MESSAGE.format(2, rowid))
+    ):
+        oracle.dump(connection, tmp_path / "dump")
+
+
+def test_dump_a_json_value_that_a_load_would_change_in_an_index_organized_table(
+    connection, cursor, tmp_path
+):
+    """The message has the ROWID of the row, which is of another kind there."""
+    _execute(
+        cursor,
+        "CREATE TABLE doc (id NUMBER PRIMARY KEY, data JSON) ORGANIZATION INDEX",
+        INSERT_JSON.format(
+            1, JSON_WITH_A_DATE.format("", '{"$oid": "507f1f77bcf86cd799439011"}')
         ),
+    )
+    ((rowid,),) = _query(cursor, "SELECT '' || ROWID FROM doc")
+
+    with pytest.raises(
+        NotImplementedError, match=re.escape(JSON_CHANGED_MESSAGE.format(1, rowid))
     ):
         oracle.dump(connection, tmp_path / "dump")

@@ -323,12 +323,12 @@ class LobConnection(Connection):
 
 
 def test_load_rows_with_a_long_json_text():
-    """A JSON text of more than 4000 bytes is a LOB.
+    """A JSON text that is long for a bind of a function is a LOB.
 
-    With the other JSON values of its row, in a statement of the rows like it: a
-    bind is a LOB in all the rows of a statement or in none.
+    With the other JSON values of its row, in a statement with the rows like it
+    that come next: the rows are loaded in the order of the dump.
     """
-    # 4000 bytes.
+    # 4000 bytes: the longest text in a table with a LOB column.
     longest = f'"{"x" * 3998}"'
     long = f'"{"x" * 3999}"'
     # 4001 bytes in 2002 characters.
@@ -345,15 +345,9 @@ def test_load_rows_with_a_long_json_text():
             [5, letters, long, "c"],
         ],
     }
-    # Only rows with a long text: one statement.
-    other = {
-        "sql": "INSERT INTO u VALUES (JSON(:1))",
-        "binds": ["json"],
-        "rows": [[long], [letters]],
-    }
     connection = LobConnection()
 
-    oracle.load(connection, f"{json.dumps(insert)}\n{json.dumps(other)}")
+    oracle.load(connection, json.dumps(insert))
 
     def lob(value):
         return TemporaryLob(Driver.DB_TYPE_CLOB, [value])
@@ -364,23 +358,74 @@ def test_load_rows_with_a_long_json_text():
     )
     assert connection.calls == [
         sizes,
-        (
-            "executemany",
-            insert["sql"],
-            [[1, "1", longest, "c"], [4, "3", None, long]],
-        ),
+        ("executemany", insert["sql"], [[1, "1", longest, "c"]]),
         sizes,
         (
             "executemany",
             insert["sql"],
-            [
-                [2, lob(long), lob("2"), long],
-                [3, None, lob(letters), None],
-                [5, lob(letters), lob(long), "c"],
-            ],
+            [[2, lob(long), lob("2"), long], [3, None, lob(letters), None]],
         ),
-        ("setinputsizes", (Driver.DB_TYPE_CLOB,)),
-        ("executemany", other["sql"], [[lob(long)], [lob(letters)]]),
+        sizes,
+        ("executemany", insert["sql"], [[4, "3", None, long]]),
+        sizes,
+        ("executemany", insert["sql"], [[5, lob(letters), lob(long), "c"]]),
+    ]
+
+
+@pytest.mark.parametrize("other", ["number", "text", "raw", "date", "float"])
+def test_load_rows_with_a_long_json_text_and_no_lob_column(other):
+    """With no LOB column a JSON text is a LOB when it is no VARCHAR2 for a bind."""
+    # 32767 bytes: the longest VARCHAR2.
+    longest = f'"{"x" * 32765}"'
+    long = f'"{"x" * 32766}"'
+    # 32768 bytes in 16385 characters.
+    letters = f'"{"é" * 16383}"'
+    insert = {
+        "sql": "INSERT INTO t VALUES (:1, JSON(:2))",
+        "binds": [other, "json"],
+        "rows": [[None, longest], [None, long], [None, "1"], [None, letters]],
+    }
+    connection = LobConnection()
+
+    oracle.load(connection, json.dumps(insert))
+
+    def lob(value):
+        return TemporaryLob(Driver.DB_TYPE_CLOB, [value])
+
+    sizes = connection.calls[0]
+    assert sizes[0] == "setinputsizes"
+    assert sizes[1][1] == Driver.DB_TYPE_CLOB
+    assert connection.calls == [
+        sizes,
+        ("executemany", insert["sql"], [[None, longest]]),
+        sizes,
+        ("executemany", insert["sql"], [[None, lob(long)]]),
+        sizes,
+        ("executemany", insert["sql"], [[None, "1"]]),
+        sizes,
+        ("executemany", insert["sql"], [[None, lob(letters)]]),
+    ]
+
+
+@pytest.mark.parametrize("lob_column", ["blob", "clob", "nclob"])
+def test_load_rows_with_a_json_text_after_each_kind_of_lob_column(lob_column):
+    """A text of more than 4000 bytes is a LOB in a table with a LOB column."""
+    long = f'"{"x" * 3999}"'
+    insert = {
+        "sql": "INSERT INTO t VALUES (:1, JSON(:2))",
+        "binds": [lob_column, "json"],
+        "rows": [[None, long]],
+    }
+    connection = LobConnection()
+
+    oracle.load(connection, json.dumps(insert))
+
+    assert connection.calls[1:] == [
+        (
+            "executemany",
+            insert["sql"],
+            [[None, TemporaryLob(Driver.DB_TYPE_CLOB, [long])]],
+        )
     ]
 
 
@@ -644,11 +689,11 @@ TYPED = (
 # The values with types that are other values after a load of their text.
 CHANGED = """
     SELECT COUNT(*), MIN('' || ROWID) FROM "T"
-    WHERE {typed} <> 0 AND DBMS_LOB.COMPARE(
+    WHERE {typed} <> 0 AND NOT JSON_EQUAL(
         JSON_SERIALIZE("{0}" RETURNING CLOB),
         JSON_SERIALIZE(JSON(JSON_SERIALIZE("{0}" RETURNING CLOB EXTENDED) EXTENDED)
             RETURNING CLOB)
-    ) <> 0
+    )
 """
 READ = 'SELECT {} FROM "T" ORDER BY "ID"'
 INSERT = 'INSERT INTO "T" ("ID", "NOTE", "DATA", "MORE") VALUES (:1, {}, {}, {})'
@@ -737,7 +782,7 @@ def test_dump_rows_of_json_columns():
     ]
 
 
-def test_dump_rows_of_a_json_value_that_no_text_keeps():
+def test_dump_rows_of_a_json_value_that_a_load_would_change():
     """The dump stops before it reads a row."""
     calls = []
     row = (("1", Lob('[{"$oracleDate":"2020-02-29T00:00:00"},{"$oid":"00"}]')), (-1,))

@@ -235,15 +235,23 @@ text of Oracle for a value with such a type, where a date is the object
 values. In an extended text Oracle reads every object of that form as the value
 it stands for, also one that is an object in the column, like the
 `{"$oid": "..."}` of the Extended JSON of MongoDB. No text keeps a value that
-has a date and an object like that, so the dump fails on it instead of caching
-another value in its place. It is the same for a vector of bits in a JSON value.
+has a date and an object like that. Before it reads a `JSON` column, the dump
+asks Oracle whether a load would change one of its values, and fails if so
+instead of caching another value in its place. It is the same for a vector of
+bits in a `JSON` value.
 
 A database restored from the cache has the same rows as the one the migrations
-create, with one known exception. On MySQL, a number inside a JSON value can
-change in its last digits if it has a fraction or doesn't fit in 64 bits:
-`mysqldump` writes the text MySQL makes of the number, and MySQL can read
-another number from that text. It was seen with numbers smaller than 0.000001
-or larger than 1e30, and with integers that don't fit in 64 bits.
+create, with two known exceptions:
+
+* On MySQL, a number inside a JSON value can change in its last digits if it
+  has a fraction or doesn't fit in 64 bits: `mysqldump` writes the text MySQL
+  makes of the number, and MySQL can read another number from that text. It was
+  seen with numbers smaller than 0.000001 or larger than 1e30, and with
+  integers that don't fit in 64 bits.
+* On Oracle, a timestamp inside a value of a `JSON` column has the offset of
+  its time zone after a load, like `+01:00`, and not its region, like
+  `Europe/Lisbon`. It is the same moment. The texts that Oracle makes of the
+  value have only the offset.
 
 ## Database names for parallel tests
 
