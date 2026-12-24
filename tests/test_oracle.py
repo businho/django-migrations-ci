@@ -1639,28 +1639,33 @@ def test_dump_and_load_json_values(tmp_path):
 
 # A string of a number of characters: its text has two more, the quotes.
 JSON_STRING = "JSON(TO_CLOB('\"') || RPAD(TO_CLOB('{}'), {}, '{}') || '\"')"
+# A CLOB of a number of characters, which is a bind of no function.
+LONG_CLOB = "RPAD(TO_CLOB('n'), 50000, 'n')"
+# The values of the columns data, note and more of each row.
 LONG_JSON_VALUES = [
-    ("JSON('1')", "JSON('2')"),
+    ("JSON('1')", "'a'", "JSON('2')"),
     # The longest text that is a VARCHAR2 for a bind: 32767 bytes.
-    (JSON_STRING.format("x", 32765, "x"), "NULL"),
-    # A byte more, and a value of another column in the same row.
-    (JSON_STRING.format("x", 32766, "x"), "JSON('3')"),
+    (JSON_STRING.format("x", 32765, "x"), LONG_CLOB, "NULL"),
+    # A byte more, with a value of another JSON column and a long CLOB.
+    (JSON_STRING.format("x", 32766, "x"), LONG_CLOB, "JSON('3')"),
     # 32768 bytes in fewer characters.
-    ("NULL", JSON_STRING.format("é", 16383, "é")),
-    ("JSON('4')", "JSON('5')"),
-    # A date in a long value.
+    ("NULL", "NULL", JSON_STRING.format("é", 16383, "é")),
+    ("JSON('4')", "'b'", "JSON('5')"),
+    # A date in a long value, and an empty CLOB, which a load creates in SQL.
     (
         (
             "JSON_OBJECT('d' VALUE JSON_SCALAR(DATE '2020-02-29'), "
             "'s' VALUE RPAD(TO_CLOB('x'), 100000, 'x') RETURNING JSON)"
         ),
+        "EMPTY_CLOB()",
         "JSON_SCALAR(DATE '2020-02-29')",
     ),
 ]
-INSERT_LONG_JSON = "INSERT INTO doc VALUES ({}, {}, {})"
-# How long the text of each value is, and the types of the date and of the others.
+INSERT_LONG_JSON = "INSERT INTO doc VALUES ({}, {}, {}, {})"
+# How long each text is, and the types of the date and of the value of more.
 LONG_JSON_STATE = """
     SELECT id, DBMS_LOB.GETLENGTH(JSON_SERIALIZE(data RETURNING CLOB)),
+           DBMS_LOB.GETLENGTH(note),
            DBMS_LOB.GETLENGTH(JSON_SERIALIZE(more RETURNING CLOB)),
            JSON_VALUE(data, '$.d.type()'), JSON_VALUE(more, '$.type()')
     FROM doc ORDER BY id
@@ -1676,10 +1681,14 @@ def test_dump_and_load_json_values_with_a_long_text(tmp_path):
         with connection.connection.cursor() as cursor:
             _execute(
                 cursor,
-                "CREATE TABLE doc (id NUMBER PRIMARY KEY, data JSON, more JSON)",
+                """
+                CREATE TABLE doc (
+                    id NUMBER PRIMARY KEY, data JSON, note CLOB, more JSON
+                )
+                """,
                 *(
-                    INSERT_LONG_JSON.format(number, data, more)
-                    for number, (data, more) in enumerate(LONG_JSON_VALUES, start=1)
+                    INSERT_LONG_JSON.format(number, *values)
+                    for number, values in enumerate(LONG_JSON_VALUES, start=1)
                 ),
             )
             before = _query(cursor, LONG_JSON_STATE)
@@ -1687,13 +1696,13 @@ def test_dump_and_load_json_values_with_a_long_text(tmp_path):
         oracle.dump(connection, tmp_path / "dump")
 
     assert before == [
-        (1, 1, 1, None, "number"),
-        (2, 32767, None, None, None),
-        (3, 32768, 1, None, "number"),
+        (1, 1, 1, 1, None, "number"),
+        (2, 32767, 50000, None, None, None),
+        (3, 32768, 50000, 1, None, "number"),
         # Two bytes for each of its 16383 letters.
-        (4, None, 16385, None, "string"),
-        (5, 1, 1, None, "number"),
-        (6, 100034, 21, "date", "date"),
+        (4, None, None, 16385, None, "string"),
+        (5, 1, 1, 1, None, "number"),
+        (6, 100034, 0, 21, "date", "date"),
     ]
 
     django.create_test_db(connection, verbosity=0)
