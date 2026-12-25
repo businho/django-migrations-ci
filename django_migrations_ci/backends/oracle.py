@@ -12,6 +12,7 @@ as the test user.
 """
 
 import decimal
+import itertools
 import json
 import re
 from contextlib import contextmanager
@@ -114,12 +115,70 @@ INPUT_SIZES = {
     "json": "DB_TYPE_CLOB",
     "nclob": "DB_TYPE_NCLOB",
 }
+# The bytes of the longest text of a JSON value that is bound as a text: a
+# longer one is a temporary LOB. The text is a bind of the JSON function, which
+# takes 32767 bytes (ORA-01461 for more).
+MAX_JSON_TEXT = 32767
 # python-oracledb 26 binds empty LOBs as nulls, so they are created in SQL.
 EMPTY_LOB_EXPRESSIONS = {
     "blob": "COALESCE(TO_BLOB({}), EMPTY_BLOB())",
     "clob": "COALESCE(TO_CLOB({}), EMPTY_CLOB())",
     "nclob": "COALESCE(TO_NCLOB({}), TO_NCLOB(EMPTY_CLOB()))",
 }
+
+# A value of the JSON type can have a type that JSON text has not, such as a
+# date or a double. Its text has a string or a number in that place, and that
+# is what Oracle reads from it. Its extended text has an object, like
+# {"$oracleDate": "2020-02-29T00:00:00"}, and Oracle reads the date from it
+# when it reads the text as extended.
+#
+# True when the text of a JSON value keeps it: Oracle reads the same value from
+# it, with the same types. What says it is the extended text of each of the two
+# values, read as a text with no types. JSON_EQUAL of the two values themselves
+# doesn't: for it a double is the same as a number of that size. JSON_EQUAL and
+# not a comparison of texts: Oracle can give the keys of an object in another
+# order when it reads the object from a text, and it is the same value. With
+# ERROR ON ERROR a comparison that fails is an error. Without it, it is false:
+# Oracle 21c says so of two texts that are only a scalar, like a number, which
+# it doesn't compare (ORA-40441). What is known to fail here is not the
+# comparison: Oracle doesn't read its own text of an object with two keys that
+# are no Unicode text (ORA-40444), and that stops the dump too.
+#
+# The comparison is of what Oracle reads from its two texts. A string that is
+# no Unicode text, like half of a surrogate pair, is U+FFFD in both of them, so
+# it is kept for this query and is not after a load.
+#
+# It has a cost. For each value Oracle writes three texts and reads them, in
+# the check of the column and again in the query of its rows.
+JSON_TEXT_KEEPS = (
+    "JSON_EQUAL(JSON(JSON_SERIALIZE({0} RETURNING CLOB EXTENDED)), "
+    "JSON(JSON_SERIALIZE(JSON(JSON_SERIALIZE({0} RETURNING CLOB)) "
+    "RETURNING CLOB EXTENDED)) ERROR ON ERROR)"
+)
+# The extended text of a JSON value that its text doesn't keep, and null for
+# the others. A load reads it with EXTENDED_JSON.
+EXTENDED_TEXT = (
+    "CASE WHEN NOT " + JSON_TEXT_KEEPS + " "
+    "THEN JSON_SERIALIZE({0} RETURNING CLOB EXTENDED) END"
+)
+EXTENDED_JSON = "JSON({} EXTENDED)"
+# How many values of a JSON column are kept by none of the two texts, and the
+# row of one of them. In an extended text Oracle reads every object of the
+# extended form as a value of its type, also one that is an object in the
+# table, like the {"$oid": "..."} of the Extended JSON of MongoDB. So a value
+# with a date and such an object is another value after a load. And Oracle
+# doesn't read some values back from its own extended text, like a vector of
+# bits, some vectors of 64 bit floats or a negative zero. JSON_EQUAL has the
+# values and not their texts: for Oracle 21c a text with only a date or a
+# number is no JSON there. The ROWID of an index-organized table is no ROWID
+# for ROWIDTOCHAR.
+JSON_CHANGED = """
+    SELECT COUNT(*), MIN('' || ROWID) FROM "{table}"
+    WHERE NOT {text_keeps} AND NOT JSON_EQUAL(
+        {column}, JSON(JSON_SERIALIZE({column} RETURNING CLOB EXTENDED) EXTENDED)
+        ERROR ON ERROR
+    )
+"""
 
 # The test user of Django, for a cursor of Django.
 USERS = "SELECT 1 FROM all_users WHERE username = %s"
@@ -296,20 +355,21 @@ def load(connection, content):
                 cursor.execute(entry["sql"])
                 continue
             kinds = entry["binds"]
-            input_sizes = (INPUT_SIZES.get(kind) for kind in kinds)
-            cursor.setinputsizes(
-                *(size and getattr(connection.Database, size) for size in input_sizes)
-            )
-            cursor.executemany(
-                entry["sql"],
-                [
-                    [
-                        _decode(kind, value)
-                        for kind, value in zip(kinds, row, strict=True)
-                    ]
-                    for row in entry["rows"]
-                ],
-            )
+            input_sizes = [INPUT_SIZES.get(kind) for kind in kinds]
+            rows = [
+                [_decode(kind, value) for kind, value in zip(kinds, row, strict=True)]
+                for row in entry["rows"]
+            ]
+            for batch in _batches(connection, kinds, rows):
+                # Before each statement. The documentation of python-oracledb
+                # doesn't say for how many statements the sizes are.
+                cursor.setinputsizes(
+                    *(
+                        size and getattr(connection.Database, size)
+                        for size in input_sizes
+                    )
+                )
+                cursor.executemany(entry["sql"], batch)
 
 
 def database_exists(connection, database_name):
@@ -413,14 +473,35 @@ def _dump(cursor, database):
 
 
 def _dump_rows(cursor, table, columns, primary_key, identity_columns):
-    # The name of each column, between quotes, and the kind of its values.
+    # The name of each column and the kind of its values.
     columns = [
-        (f'"{column}"', _column_kind(table, column, data_type))
+        (column, _column_kind(table, column, data_type))
         for column, data_type in columns
     ]
+    # The JSON columns first, in the query and in the statements of a load.
+    # There the text of a JSON value is a bind of a function, and after the
+    # bind of a long value of a LOB column a text of more than 8191 bytes is
+    # ORA-24816, for all the rows of the statement.
+    columns.sort(key=lambda column: column[1] != "json")
+    for column, kind in columns:
+        if kind == "json":
+            _check_json(cursor, table, column)
+    # The names between quotes, for the statements.
+    columns = [(f'"{column}"', kind) for column, kind in columns]
     kinds = [kind for _, kind in columns]
+    json_positions = [
+        position for position, kind in enumerate(kinds, start=1) if kind == "json"
+    ]
+    # After the values of a row, the extended text of each of its JSON values
+    # that needs it.
     select_list = ", ".join(
-        SELECT_EXPRESSIONS.get(kind, "{}").format(name) for name, kind in columns
+        [
+            *(
+                SELECT_EXPRESSIONS.get(kind, "{}").format(name)
+                for name, kind in columns
+            ),
+            *(EXTENDED_TEXT.format(name) for name, kind in columns if kind == "json"),
+        ]
     )
     query = f'SELECT {select_list} FROM "{table}"'
     if primary_key:
@@ -429,11 +510,13 @@ def _dump_rows(cursor, table, columns, primary_key, identity_columns):
 
     column_list = ", ".join(name for name, _ in columns)
 
-    def insert(empty_lobs):
+    def insert(empty_lobs, extended):
         binds = []
         for position, kind in enumerate(kinds, start=1):
             if position in empty_lobs:
                 expression = EMPTY_LOB_EXPRESSIONS[kind]
+            elif position in extended:
+                expression = EXTENDED_JSON
             else:
                 expression = BIND_EXPRESSIONS.get(kind, "{}")
             binds.append(expression.format(f":{position}"))
@@ -441,6 +524,11 @@ def _dump_rows(cursor, table, columns, primary_key, identity_columns):
 
     with cursor.connection.cursor() as data_cursor:
         data_cursor.arraysize = BATCH_SIZE
+        # The rows of a batch come in one round trip, the first batch with
+        # the statement. By default two rows come with it and the others of
+        # their batch in a fetch, and Oracle 21c frees the text of a JSON
+        # value at the next fetch of rows: before those two were read.
+        data_cursor.prefetchrows = BATCH_SIZE
         data_cursor.execute(query)
         rows = data_cursor.fetchmany()
         if not rows:
@@ -452,10 +540,22 @@ def _dump_rows(cursor, table, columns, primary_key, identity_columns):
                 yield {"sql": _identity_sql(table, column, *BY_DEFAULT)}
 
         while rows:
-            # Rows with empty LOBs are inserted apart, to create the empty LOBs.
+            # Rows with empty LOBs are inserted apart, to create the empty LOBs,
+            # and so are the ones with a JSON value that is read as extended.
+            # So a load can leave the rows of a table in another order, for a
+            # query that doesn't order them.
             batches = {}
-            for row in rows:
-                # A row is what the query asked for: a value for each column.
+            # A row is what the query asked for: a value for each column, and
+            # then an extended text or nothing for each JSON column.
+            for row in map(list, rows):
+                extended = []
+                for position in json_positions:
+                    text = row.pop(len(kinds))
+                    if text is not None:
+                        # In the place of the text of the value, which is not
+                        # read then: each LOB that is read is a round trip.
+                        row[position - 1] = text
+                        extended.append(position)
                 values = [
                     _encode(kind, value) for kind, value in zip(kinds, row, strict=True)
                 ]
@@ -464,9 +564,13 @@ def _dump_rows(cursor, table, columns, primary_key, identity_columns):
                     for position, kind in enumerate(kinds, start=1)
                     if kind in EMPTY_LOB_EXPRESSIONS and values[position - 1] == ""
                 )
-                batches.setdefault(empty_lobs, []).append(values)
-            for empty_lobs, batch in batches.items():
-                yield {"sql": insert(empty_lobs), "binds": kinds, "rows": batch}
+                batches.setdefault((empty_lobs, tuple(extended)), []).append(values)
+            for (empty_lobs, extended), batch in batches.items():
+                yield {
+                    "sql": insert(empty_lobs, extended),
+                    "binds": kinds,
+                    "rows": batch,
+                }
             rows = data_cursor.fetchmany()
 
     # Identities continue where they were in the dumped database. The highest
@@ -570,6 +674,33 @@ def _column_kind(table, column, data_type):
     return kind
 
 
+def _check_json(cursor, table, column):
+    """Stop the dump of a JSON column with a value that a load would change.
+
+    Oracle says which ones, from what it reads in its own texts. It doesn't
+    say it for the region of a time zone, which is its offset after a load, nor
+    for a negative zero in a vector of 32 bit floats. And this query doesn't ask
+    it for a string that is no Unicode text, like half of a surrogate pair:
+    Oracle writes U+FFFD in that place, in the two texts of the value.
+    """
+    name = f'"{column}"'
+    query = JSON_CHANGED.format(
+        table=table, column=name, text_keeps=JSON_TEXT_KEEPS.format(name)
+    )
+    ((changed, rowid),) = _rows(cursor, query)
+    if changed:
+        msg = (
+            f"Can't dump Oracle JSON column {table}.{column}: a load would change "
+            f"{changed} of its values, like the one of the row with ROWID {rowid}. "
+            "Oracle reads another value from the JSON text of such a value and "
+            "from its extended text. It can have a type that JSON text has not, "
+            'like a date, and also an object like {"$oid": "..."}. Or Oracle '
+            "doesn't read it back from its own text, like a vector of bits, some "
+            "vectors of 64 bit floats or a negative zero."
+        )
+        raise NotImplementedError(msg)
+
+
 def _encode(kind, value):
     if hasattr(value, "read"):
         value = value.read()
@@ -580,6 +711,40 @@ def _encode(kind, value):
     if kind == "number" and re.fullmatch(r"-?\d+", value):
         return int(value)
     return value
+
+
+def _batches(connection, kinds, rows):
+    """Give the rows for each statement of a load, in the order that they have.
+
+    The text of a JSON value is a bind of the JSON function, which takes no
+    text of more than 32767 bytes. A temporary LOB works for every length, with
+    two more round trips to create it. A bind is a LOB in all the rows of a
+    statement or in none, so the rows with a long text that come one after the
+    other go in a statement of their own, with a LOB for each of their JSON
+    values.
+    """
+    texts = [position for position, kind in enumerate(kinds) if kind == "json"]
+
+    def has_long_text(row):
+        return any(
+            row[position] is not None and len(row[position].encode()) > MAX_JSON_TEXT
+            for position in texts
+        )
+
+    for long, group in itertools.groupby(rows, has_long_text):
+        batch = list(group)
+        if long:
+            for row in batch:
+                for position in texts:
+                    if row[position] is not None:
+                        row[position] = _lob(connection, row[position])
+        yield batch
+
+
+def _lob(connection, text):
+    lob = connection.connection.createlob(connection.Database.DB_TYPE_CLOB)
+    lob.write(text)
+    return lob
 
 
 def _decode(kind, value):
