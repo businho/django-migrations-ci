@@ -269,28 +269,51 @@ def _query(cursor, query):
     ]
 
 
-def _keep_identities(connection):
-    """Ask Oracle to keep the values that it has in memory for each identity.
+def _for_identities(connection, procedure):
+    """Call a procedure of DBMS_SHARED_POOL for the sequence of each identity.
 
-    Oracle has 20 values of an identity ready in memory, and it can drop them
-    when it needs the memory. The identity then continues after them: at 21
-    after the ids 1 and 2. A test that expects the next id of an identity that
-    was used fails then, with the package right. Oracle doesn't drop the values
-    of a sequence that it was asked to keep. The test user has no right to ask
-    for it, so the main user does.
-
-    Call it after the tables are created and before an identity gives an id.
+    The main user calls it: the test user has no right to.
     """
     creation = connection.creation
     user = creation._test_database_user()
-    with connection.cursor() as cursor:
+    connection.ensure_connection()
+    with connection.connection.cursor() as cursor:
         cursor.execute("SELECT sequence_name FROM user_tab_identity_cols")
         sequences = [sequence for (sequence,) in cursor.fetchall()]
-    with creation._maindb_connection.cursor() as cursor:
-        for sequence in sequences:
-            # Q is the flag of a sequence.
-            cursor.callproc("SYS.DBMS_SHARED_POOL.KEEP", [f'{user}."{sequence}"', "Q"])
-    creation._maindb_connection.close()
+    # With no identity it is a call at the wrong moment, before the tables.
+    assert sequences
+    main = creation._maindb_connection
+    main.ensure_connection()
+    try:
+        with main.connection.cursor() as cursor:
+            for sequence in sequences:
+                # Q is the flag of a sequence.
+                cursor.callproc(
+                    f"SYS.DBMS_SHARED_POOL.{procedure}", [f'{user}."{sequence}"', "Q"]
+                )
+    finally:
+        main.close()
+
+
+def _keep_identities(connection):
+    """Ask Oracle to keep the values that it has in memory for each identity.
+
+    Oracle has values of an identity ready in memory, 20 when the column
+    doesn't say how many. Its documentation says that they are lost when the
+    sequence is aged out of the shared pool. The identity then continues after
+    them: at 21 after the ids 1 and 2. A test that expects the next id of an
+    identity that was used fails then, with the package right. Oracle doesn't
+    drop the values of a sequence that it was asked to keep.
+
+    Call it after the tables are created. Before an identity gives its first
+    id is the moment that leaves no time for a value to be dropped.
+    """
+    _for_identities(connection, "KEEP")
+
+
+def _drop_identity_values(connection):
+    """Make Oracle drop the values that it has in memory for each identity."""
+    _for_identities(connection, "PURGE")
 
 
 def _load(connection, statements):
@@ -748,6 +771,65 @@ def test_settle_identities_that_were_never_used(cursor):
     assert identity_columns == {"UNUSED": [("ID", "BY DEFAULT", "NO", 1)]}
     # Nothing changed: nothing to compile.
     assert statements.statements == [oracle.IDENTITY_COLUMNS]
+
+
+USED = [
+    "CREATE TABLE used (id NUMBER GENERATED ALWAYS AS IDENTITY, n NUMBER)",
+    "INSERT INTO used (n) VALUES (1)",
+    "INSERT INTO used (n) VALUES (2)",
+]
+USE = "INSERT INTO used (n) VALUES (3)"
+USED_IDS = "SELECT id FROM used ORDER BY n"
+
+
+def test_drop_identity_values(connection, cursor):
+    """What the tests of identities are kept from: the next id is not 3."""
+    _execute(cursor, *USED)
+
+    _drop_identity_values(connection)
+
+    cursor.execute(USE)
+    assert _query(cursor, USED_IDS) == [(1,), (2,), (21,)]
+
+
+def test_keep_identities(connection, cursor):
+    table, *rows = USED
+    cursor.execute(table)
+    _keep_identities(connection)
+    _execute(cursor, *rows)
+
+    # Oracle refuses to drop what it keeps: ORA-06596 on Oracle 23.
+    with pytest.raises(connection.Database.DatabaseError):
+        _drop_identity_values(connection)
+
+    cursor.execute(USE)
+    assert _query(cursor, USED_IDS) == [(1,), (2,), (3,)]
+
+
+def test_dump_and_load_an_identity_that_lost_its_values(tmp_path):
+    """Oracle dropped the values of an identity before the dump.
+
+    The dumped database continues after them, and so does the loaded one.
+    """
+    connection = connections["default"]
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            _execute(cursor, *USED)
+            connection.connection.commit()
+            _drop_identity_values(connection)
+            oracle.dump(connection, tmp_path / "dump")
+            cursor.execute(USE)
+            assert _query(cursor, USED_IDS) == [(1,), (2,), (21,)]
+
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        oracle.load(connection, (tmp_path / "dump").read_text())
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            cursor.execute(USE)
+            assert _query(cursor, USED_IDS) == [(1,), (2,), (21,)]
 
 
 def test_dump_comments(cursor):
