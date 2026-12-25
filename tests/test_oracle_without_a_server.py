@@ -726,6 +726,37 @@ def test_dump_rows_of_json_columns():
     ]
 
 
+class ReadLob(Lob):
+    """A LOB that says whether it was read."""
+
+    was_read = False
+
+    def read(self):
+        self.was_read = True
+        return super().read()
+
+
+def test_dump_rows_reads_one_text_of_a_json_value():
+    """The text of a JSON value that has its extended text is not read.
+
+    Each LOB that is read is one more round trip to Oracle.
+    """
+    double = '{"$numberDouble":1.5}'
+    texts = [ReadLob("1.5"), ReadLob("1")]
+    extended = ReadLob(double)
+    rows = [((texts[0], "1"), (extended,)), ((texts[1], "2"), (None,))]
+    cursor = JsonCursor([], (0, None), rows)
+    columns = [("ID", "NUMBER"), ("DATA", "JSON")]
+
+    statements = list(oracle._dump_rows(cursor, "T", columns, ["ID"], []))
+
+    assert [statement["rows"] for statement in statements] == [
+        [[double, 1]],
+        [["1", 2]],
+    ]
+    assert [lob.was_read for lob in [*texts, extended]] == [False, True, True]
+
+
 def test_dump_rows_of_a_json_value_that_a_load_would_change():
     """The dump stops before it reads a row."""
     calls = []
@@ -742,8 +773,8 @@ def test_dump_rows_of_a_json_value_that_a_load_would_change():
             "Oracle reads another value from the JSON text of such a value and "
             "from its extended text. It can have a type that JSON text has not, "
             'like a date, and also an object like {"$oid": "..."}. Or Oracle '
-            "doesn't read it back from its own text, like a vector of bits or a "
-            "negative zero."
+            "doesn't read it back from its own text, like a vector of bits, some "
+            "vectors of 64 bit floats or a negative zero."
         ),
     ):
         list(oracle._dump_rows(cursor, "T", columns, ["ID"], []))

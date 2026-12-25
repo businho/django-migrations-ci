@@ -1754,6 +1754,74 @@ JSON_KEYS = [
 ]
 
 
+def test_dump_and_load_json_values_of_a_table_with_a_name_in_quotes(tmp_path):
+    """The names of the table and of the column are between quotes.
+
+    Also in the query that asks which values a load would change.
+    """
+    connection = connections["default"]
+    state = """
+        SELECT id, JSON_VALUE("the data", '$.type()') FROM "my docs" ORDER BY id
+    """
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            _execute(
+                cursor,
+                'CREATE TABLE "my docs" (id NUMBER PRIMARY KEY, "the data" JSON)',
+                """INSERT INTO "my docs" VALUES (1, JSON('1'))""",
+                """INSERT INTO "my docs" VALUES (2, JSON_SCALAR(DATE '2020-02-29'))""",
+            )
+            before = _query(cursor, state)
+        connection.connection.commit()
+        oracle.dump(connection, tmp_path / "dump")
+
+    assert before == [(1, "number"), (2, "date")]
+
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        oracle.load(connection, (tmp_path / "dump").read_text())
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            assert _query(cursor, state) == before
+
+
+def test_dump_and_load_a_json_string_with_half_a_surrogate_pair(tmp_path):
+    """A string that is no Unicode text has U+FFFD in that place after a load.
+
+    Oracle takes half of a surrogate pair in a string of a JSON value, and
+    python-oracledb reads U+FFFD in the text that Oracle makes of it. The README
+    has it as an exception. It was so before the dump kept the types of the
+    JSON values.
+    """
+    connection = connections["default"]
+    state = "SELECT RAWTOHEX(UTL_RAW.CAST_TO_RAW(JSON_SERIALIZE(data))) FROM doc"
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            _execute(
+                cursor,
+                "CREATE TABLE doc (id NUMBER PRIMARY KEY, data JSON)",
+                r"""INSERT INTO doc VALUES (1, JSON('["\ud83d"]'))""",
+            )
+            before = _query(cursor, state)
+        connection.connection.commit()
+        oracle.dump(connection, tmp_path / "dump")
+
+    # The bytes of [" and of "], and between them the ones of U+D83D.
+    assert before == [("5B22EDA0BD225D",)]
+
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        oracle.load(connection, (tmp_path / "dump").read_text())
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            # And the ones of U+FFFD.
+            assert _query(cursor, state) == [("5B22EFBFBD225D",)]
+
+
 def test_dump_and_load_a_json_value_written_by_the_driver(tmp_path):
     """Dicts that python-oracledb binds as JSON values, one with a datetime.
 
@@ -1969,9 +2037,9 @@ INSERT_KEYLESS = "INSERT INTO keyless VALUES (2, RPAD('n', 4000, 'n'), {})"
 def test_load_json_values_with_a_long_text_in_the_order_of_the_dump(tmp_path):
     """The row with a long text stays between the others.
 
-    A table with no primary key is dumped in the order that its rows have. In
-    the statement the long text is a LOB before the longest text of a VARCHAR2
-    column.
+    The rows of a statement of the dump are loaded in its order, also when one
+    of them has a text that is a LOB, before the longest text of a VARCHAR2
+    column. The table has no primary key: nothing else orders its rows.
     """
     connection = connections["default"]
     django.create_test_db(connection, verbosity=0)
@@ -2191,7 +2259,7 @@ JSON_CHANGED_MESSAGE = (
     "JSON text of such a value and from its extended text. It can have a type "
     "that JSON text has not, like a date, and also an object like "
     '{{"$oid": "..."}}. Or Oracle doesn\'t read it back from its own text, like a '
-    "vector of bits or a negative zero."
+    "vector of bits, some vectors of 64 bit floats or a negative zero."
 )
 
 
@@ -2215,6 +2283,9 @@ JSON_CHANGED_MESSAGE = (
         # A vector of bits, which Oracle 23 reads as an object from its own
         # extended text. It has no vectors of bits before 23.5.
         ((23, 5), "JSON_SCALAR(TO_VECTOR('[1, 0, 255]', 24, BINARY))"),
+        # A vector of 64 bit floats with an element of thirteen digits. Oracle
+        # 23.26 writes 3.186334968293E-011 for it, in its two texts.
+        ((23, 4), "JSON_SCALAR(TO_VECTOR('[0.3186334968293]', 1, FLOAT64))"),
     ],
 )
 def test_dump_a_json_value_that_a_load_would_change(

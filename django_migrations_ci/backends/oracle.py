@@ -138,8 +138,12 @@ EMPTY_LOB_EXPRESSIONS = {
 # doesn't: for it a double is the same as a number of that size. JSON_EQUAL and
 # not a comparison of texts: Oracle can give the keys of an object in another
 # order when it reads the object from a text, and it is the same value. With
-# ERROR ON ERROR a failure of the comparison is an error, and not a value that
-# its text doesn't keep.
+# ERROR ON ERROR a comparison that fails is an error. Without it, it is false:
+# Oracle 21c says so of two texts that are only a scalar, like a number, which
+# it doesn't compare (ORA-40441). No value is known that makes this one fail.
+#
+# It has a cost. For each value Oracle writes three texts and reads them, in
+# the check of the column and again in the query of its rows.
 JSON_TEXT_KEEPS = (
     "JSON_EQUAL(JSON(JSON_SERIALIZE({0} RETURNING CLOB EXTENDED)), "
     "JSON(JSON_SERIALIZE(JSON(JSON_SERIALIZE({0} RETURNING CLOB)) "
@@ -350,7 +354,8 @@ def load(connection, content):
                 for row in entry["rows"]
             ]
             for batch in _batches(connection, kinds, rows):
-                # The sizes are for one statement.
+                # Before each statement: python-oracledb documents the sizes
+                # for the call that comes next, and nothing for the others.
                 cursor.setinputsizes(
                     *(
                         size and getattr(connection.Database, size)
@@ -491,7 +496,6 @@ def _dump_rows(cursor, table, columns, primary_key, identity_columns):
             *(EXTENDED_TEXT.format(name) for name, kind in columns if kind == "json"),
         ]
     )
-    row_kinds = [*kinds, *(None for _ in json_positions)]
     query = f'SELECT {select_list} FROM "{table}"'
     if primary_key:
         order = ", ".join(f'"{column}"' for column in primary_key)
@@ -534,19 +538,20 @@ def _dump_rows(cursor, table, columns, primary_key, identity_columns):
             # So a table with no primary key can have its rows in another order
             # after a load.
             batches = {}
-            for row in rows:
-                # A row is what the query asked for: a value for each column,
-                # and then an extended text or nothing for each JSON column.
-                values = [
-                    _encode(kind, value)
-                    for kind, value in zip(row_kinds, row, strict=True)
-                ]
+            # A row is what the query asked for: a value for each column, and
+            # then an extended text or nothing for each JSON column.
+            for row in map(list, rows):
                 extended = []
-                for index, position in enumerate(json_positions, start=len(kinds)):
-                    if values[index] is not None:
-                        values[position - 1] = values[index]
+                for position in json_positions:
+                    text = row.pop(len(kinds))
+                    if text is not None:
+                        # In the place of the text of the value, which is not
+                        # read then: each LOB that is read is a round trip.
+                        row[position - 1] = text
                         extended.append(position)
-                del values[len(kinds) :]
+                values = [
+                    _encode(kind, value) for kind, value in zip(kinds, row, strict=True)
+                ]
                 empty_lobs = tuple(
                     position
                     for position, kind in enumerate(kinds, start=1)
@@ -665,9 +670,11 @@ def _column_kind(table, column, data_type):
 def _check_json(cursor, table, column):
     """Stop the dump of a JSON column with a value that a load would change.
 
-    Oracle says which ones. It doesn't say it for the region of a time zone,
-    which is its offset after a load, nor for a negative zero in a vector of
-    32 bit floats.
+    Oracle says which ones, from what it reads in its own texts. It doesn't
+    say it for the region of a time zone, which is its offset after a load, nor
+    for a negative zero in a vector of 32 bit floats. And it can't say it for a
+    string that is no Unicode text, like half of a surrogate pair:
+    python-oracledb reads U+FFFD in that place.
     """
     name = f'"{column}"'
     query = JSON_CHANGED.format(
@@ -681,8 +688,8 @@ def _check_json(cursor, table, column):
             "Oracle reads another value from the JSON text of such a value and "
             "from its extended text. It can have a type that JSON text has not, "
             'like a date, and also an object like {"$oid": "..."}. Or Oracle '
-            "doesn't read it back from its own text, like a vector of bits or a "
-            "negative zero."
+            "doesn't read it back from its own text, like a vector of bits, some "
+            "vectors of 64 bit floats or a negative zero."
         )
         raise NotImplementedError(msg)
 

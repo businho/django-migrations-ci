@@ -236,13 +236,17 @@ the extended text of Oracle, where a date is the object
 object of that form as the value it stands for, also one that is an object in
 the column, like the `{"$oid": "..."}` of the Extended JSON of MongoDB. So no
 text keeps a value that has a date and an object like that. And Oracle doesn't
-read some values back from its own text, like a vector of bits or a negative
-zero. Before it reads a `JSON` column, the dump asks Oracle whether a load would
-change one of its values, and fails if so instead of caching another value in
-its place.
+read some values back from its own text, like a vector of bits, some vectors of
+64 bit floats or a negative zero. Before it reads a `JSON` column, the dump asks
+Oracle whether a load would change one of its values, and fails if so instead
+of caching another value in its place.
+
+On Oracle, the rows of a table with no primary key can be in another order
+after a load. Rows with an empty LOB, and rows with a `JSON` value that the dump
+has as extended text, are inserted apart from the others.
 
 A database restored from the cache has the same rows as the one the migrations
-create, with three known exceptions:
+create, with these known exceptions:
 
 * On MySQL, a number inside a JSON value can change in its last digits if it
   has a fraction or doesn't fit in 64 bits: `mysqldump` writes the text MySQL
@@ -256,6 +260,13 @@ create, with three known exceptions:
 * On Oracle, a negative zero in a vector of 32 bit floats inside a value of a
   `JSON` column is a zero with no sign after a load. Oracle says that the two
   vectors are the same.
+* On Oracle, an object inside a value of a `JSON` column can have its keys in
+  another order after a load. Oracle orders the keys when it reads an object
+  from a text, and says that the two values are the same. It was seen with
+  objects of more than ten keys that python-oracledb wrote.
+* On Oracle, a string inside a value of a `JSON` column can have what is no
+  Unicode text, like half of a surrogate pair. After a load it has the
+  character U+FFFD in that place.
 
 ## Database names for parallel tests
 
