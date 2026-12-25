@@ -323,26 +323,26 @@ class LobConnection(Connection):
 
 
 def test_load_rows_with_a_long_json_text():
-    """A JSON text that is long for a bind of a function is a LOB.
+    """A JSON text that is no VARCHAR2 for a bind is a LOB.
 
     With the other JSON values of its row, in a statement with the rows like it
     that come next: the rows are loaded in the order of the dump.
     """
-    # 4000 bytes: the longest text in a table with a LOB column.
-    longest = f'"{"x" * 3998}"'
-    long = f'"{"x" * 3999}"'
-    # 4001 bytes in 2002 characters.
-    letters = f'"{"é" * 1999}x"'
+    # 32767 bytes: the longest VARCHAR2 for a bind.
+    longest = f'"{"x" * 32765}"'
+    long = f'"{"x" * 32766}"'
+    # 32768 bytes in 16385 characters.
+    letters = f'"{"é" * 16383}"'
     insert = {
-        "sql": "INSERT INTO t VALUES (:1, JSON(:2), JSON(:3 EXTENDED), :4)",
-        "binds": ["number", "json", "json", "clob"],
+        "sql": "INSERT INTO t VALUES (JSON(:1), JSON(:2 EXTENDED), :3, :4)",
+        "binds": ["json", "json", "number", "clob"],
         "rows": [
-            [1, "1", longest, "c"],
+            ["1", longest, 1, "c"],
             # The long text of a CLOB column is no bind of a function.
-            [2, long, "2", long],
-            [3, None, letters, None],
-            [4, "3", None, long],
-            [5, letters, long, "c"],
+            [long, "2", 2, long],
+            [None, letters, 3, None],
+            ["3", None, 4, long],
+            [letters, long, 5, "c"],
         ],
     }
     connection = LobConnection()
@@ -354,78 +354,21 @@ def test_load_rows_with_a_long_json_text():
 
     sizes = (
         "setinputsizes",
-        (None, Driver.DB_TYPE_CLOB, Driver.DB_TYPE_CLOB, Driver.DB_TYPE_CLOB),
+        (Driver.DB_TYPE_CLOB, Driver.DB_TYPE_CLOB, None, Driver.DB_TYPE_CLOB),
     )
     assert connection.calls == [
         sizes,
-        ("executemany", insert["sql"], [[1, "1", longest, "c"]]),
+        ("executemany", insert["sql"], [["1", longest, 1, "c"]]),
         sizes,
         (
             "executemany",
             insert["sql"],
-            [[2, lob(long), lob("2"), long], [3, None, lob(letters), None]],
+            [[lob(long), lob("2"), 2, long], [None, lob(letters), 3, None]],
         ),
         sizes,
-        ("executemany", insert["sql"], [[4, "3", None, long]]),
+        ("executemany", insert["sql"], [["3", None, 4, long]]),
         sizes,
-        ("executemany", insert["sql"], [[5, lob(letters), lob(long), "c"]]),
-    ]
-
-
-@pytest.mark.parametrize("other", ["number", "text", "raw", "date", "float"])
-def test_load_rows_with_a_long_json_text_and_no_lob_column(other):
-    """With no LOB column a JSON text is a LOB when it is no VARCHAR2 for a bind."""
-    # 32767 bytes: the longest VARCHAR2.
-    longest = f'"{"x" * 32765}"'
-    long = f'"{"x" * 32766}"'
-    # 32768 bytes in 16385 characters.
-    letters = f'"{"é" * 16383}"'
-    insert = {
-        "sql": "INSERT INTO t VALUES (:1, JSON(:2))",
-        "binds": [other, "json"],
-        "rows": [[None, longest], [None, long], [None, "1"], [None, letters]],
-    }
-    connection = LobConnection()
-
-    oracle.load(connection, json.dumps(insert))
-
-    def lob(value):
-        return TemporaryLob(Driver.DB_TYPE_CLOB, [value])
-
-    sizes = connection.calls[0]
-    assert sizes[0] == "setinputsizes"
-    assert sizes[1][1] == Driver.DB_TYPE_CLOB
-    assert connection.calls == [
-        sizes,
-        ("executemany", insert["sql"], [[None, longest]]),
-        sizes,
-        ("executemany", insert["sql"], [[None, lob(long)]]),
-        sizes,
-        ("executemany", insert["sql"], [[None, "1"]]),
-        sizes,
-        ("executemany", insert["sql"], [[None, lob(letters)]]),
-    ]
-
-
-@pytest.mark.parametrize("lob_column", ["blob", "clob", "nclob"])
-def test_load_rows_with_a_json_text_after_each_kind_of_lob_column(lob_column):
-    """A text of more than 4000 bytes is a LOB in a table with a LOB column."""
-    long = f'"{"x" * 3999}"'
-    insert = {
-        "sql": "INSERT INTO t VALUES (:1, JSON(:2))",
-        "binds": [lob_column, "json"],
-        "rows": [[None, long]],
-    }
-    connection = LobConnection()
-
-    oracle.load(connection, json.dumps(insert))
-
-    assert connection.calls[1:] == [
-        (
-            "executemany",
-            insert["sql"],
-            [[None, TemporaryLob(Driver.DB_TYPE_CLOB, [long])]],
-        )
+        ("executemany", insert["sql"], [[lob(letters), lob(long), 5, "c"]]),
     ]
 
 
@@ -659,8 +602,8 @@ def test_dump_rows_reads_a_batch_in_one_round_trip():
 class JsonCursor(Cursor):
     """A cursor of a table with JSON columns: its answer, and the rows it reads.
 
-    A row is its values and, when the query asks which of its JSON values have a
-    type that JSON text has not, the numbers that say it.
+    A row is its values and, when the query asks for the extended text of the
+    JSON values that need it, those texts.
     """
 
     def __init__(self, calls, answer, *batches):
@@ -669,9 +612,9 @@ class JsonCursor(Cursor):
 
         def execute(sql):
             calls.append(("read", sql))
-            asked = "DBMS_LOB.COMPARE" in sql
+            asked = "CASE WHEN NOT JSON_EQUAL" in sql
             data_cursor.batches = [
-                [(*values, *typed) if asked else values for values, typed in batch]
+                [(*values, *texts) if asked else values for values, texts in batch]
                 for batch in batches
             ]
 
@@ -681,20 +624,27 @@ class JsonCursor(Cursor):
         )
 
 
-# Not 0 for a value that has not the same text with and without its types.
-TYPED = (
-    'DBMS_LOB.COMPARE(JSON_SERIALIZE("{0}" RETURNING CLOB), '
-    'JSON_SERIALIZE("{0}" RETURNING CLOB EXTENDED))'
+# True when Oracle reads the same value from the text of a JSON value, with the
+# same types: the extended texts of the two say it.
+KEEPS = (
+    'JSON_EQUAL(JSON(JSON_SERIALIZE("{0}" RETURNING CLOB EXTENDED)), '
+    'JSON(JSON_SERIALIZE(JSON(JSON_SERIALIZE("{0}" RETURNING CLOB)) '
+    "RETURNING CLOB EXTENDED)) ERROR ON ERROR)"
 )
-# The values with types that are other values after a load of their text.
+# The extended text of a value that its text doesn't keep.
+EXTENDED = (
+    "CASE WHEN NOT " + KEEPS + ' THEN JSON_SERIALIZE("{0}" RETURNING CLOB EXTENDED) END'
+)
+# The values that none of the two texts keeps.
 CHANGED = """
     SELECT COUNT(*), MIN('' || ROWID) FROM "T"
-    WHERE {typed} <> 0 AND NOT JSON_EQUAL(
+    WHERE NOT {keeps} AND NOT JSON_EQUAL(
         "{0}", JSON(JSON_SERIALIZE("{0}" RETURNING CLOB EXTENDED) EXTENDED)
+        ERROR ON ERROR
     )
 """
 READ = 'SELECT {} FROM "T" ORDER BY "ID"'
-INSERT = 'INSERT INTO "T" ("ID", "NOTE", "DATA", "MORE") VALUES (:1, {}, {}, {})'
+INSERT = 'INSERT INTO "T" ("DATA", "MORE", "ID", "NOTE") VALUES ({}, {}, :3, {})'
 
 
 def _words(sql):
@@ -704,78 +654,74 @@ def _words(sql):
 def test_dump_rows_of_json_columns():
     """Each JSON value has the text that keeps it, and its row says which one.
 
-    The extended text when the value has a type that JSON text has not, in a
-    statement that reads it as extended. Oracle says which values those are.
+    Its JSON text, or its extended text when Oracle says that the first one
+    doesn't keep it, in a statement that reads it as extended. The JSON columns
+    come first, in the query and in the statements.
     """
     calls = []
     double = '{"$numberDouble":1.5}'
     rows = [
-        # The values of a row, and a number for each of its JSON values.
-        (("1", Lob("a"), Lob(double), Lob("[]")), (-1, 0)),
-        (("2", Lob("b"), Lob('{"$oid":"00"}'), None), (0, None)),
-        (("3", Lob("c"), Lob("1"), Lob(double)), (0, -1)),
-        (("4", Lob("d"), Lob(double), Lob("2")), (-1, 0)),
-        (("5", None, None, Lob("3")), (None, 0)),
+        # The values of a row, and what the query gives for the extended text of
+        # each of its JSON values.
+        ((Lob("1.5"), Lob("[]"), "1", Lob("a")), (Lob(double), None)),
+        ((Lob('{"$oid":"00"}'), None, "2", Lob("b")), (None, None)),
+        ((Lob("1"), Lob("1.5"), "3", Lob("c")), (None, Lob(double))),
+        ((Lob("1.5"), Lob("2"), "4", Lob("d")), (Lob(double), None)),
+        ((None, Lob("3"), "5", None), (None, None)),
         # An empty CLOB, which is created in SQL.
-        (("6", Lob(""), Lob(double), Lob(double)), (-1, -1)),
+        ((Lob("1.5"), Lob("1.5"), "6", Lob("")), (Lob(double), Lob(double))),
     ]
     cursor = JsonCursor(calls, (0, None), rows[:4], rows[4:])
     columns = [("ID", "NUMBER"), ("NOTE", "CLOB"), ("DATA", "JSON"), ("MORE", "JSON")]
 
     statements = list(oracle._dump_rows(cursor, "T", columns, ["ID"], []))
 
-    data, more = (
-        f'JSON_SERIALIZE("{column}" RETURNING CLOB EXTENDED)'
-        for column in ("DATA", "MORE")
-    )
-    number = oracle.SELECT_EXPRESSIONS["number"].format('"ID"')
     selected = ", ".join(
         [
-            number,
+            'JSON_SERIALIZE("DATA" RETURNING CLOB)',
+            'JSON_SERIALIZE("MORE" RETURNING CLOB)',
+            oracle.SELECT_EXPRESSIONS["number"].format('"ID"'),
             'TO_CLOB("NOTE")',
-            data,
-            more,
-            TYPED.format("DATA"),
-            TYPED.format("MORE"),
+            EXTENDED.format("DATA"),
+            EXTENDED.format("MORE"),
         ]
     )
-    read = READ.format(selected)
     assert [(call, _words(sql)) for call, sql in calls] == [
-        ("execute", _words(CHANGED.format("DATA", typed=TYPED.format("DATA")))),
-        ("execute", _words(CHANGED.format("MORE", typed=TYPED.format("MORE")))),
-        ("read", _words(read)),
+        ("execute", _words(CHANGED.format("DATA", keeps=KEEPS.format("DATA")))),
+        ("execute", _words(CHANGED.format("MORE", keeps=KEEPS.format("MORE")))),
+        ("read", _words(READ.format(selected))),
     ]
-    binds = ["number", "clob", "json", "json"]
+    binds = ["json", "json", "number", "clob"]
     assert statements == [
         {
-            "sql": INSERT.format(":2", "JSON(:3 EXTENDED)", "JSON(:4)"),
+            "sql": INSERT.format("JSON(:1 EXTENDED)", "JSON(:2)", ":4"),
             "binds": binds,
-            "rows": [[1, "a", double, "[]"], [4, "d", double, "2"]],
+            "rows": [[double, "[]", 1, "a"], [double, "2", 4, "d"]],
         },
         {
-            "sql": INSERT.format(":2", "JSON(:3)", "JSON(:4)"),
+            "sql": INSERT.format("JSON(:1)", "JSON(:2)", ":4"),
             "binds": binds,
-            "rows": [[2, "b", '{"$oid":"00"}', None]],
+            "rows": [['{"$oid":"00"}', None, 2, "b"]],
         },
         {
-            "sql": INSERT.format(":2", "JSON(:3)", "JSON(:4 EXTENDED)"),
+            "sql": INSERT.format("JSON(:1)", "JSON(:2 EXTENDED)", ":4"),
             "binds": binds,
-            "rows": [[3, "c", "1", double]],
+            "rows": [["1", double, 3, "c"]],
         },
         # The rows of the next batch.
         {
-            "sql": INSERT.format(":2", "JSON(:3)", "JSON(:4)"),
+            "sql": INSERT.format("JSON(:1)", "JSON(:2)", ":4"),
             "binds": binds,
-            "rows": [[5, None, None, "3"]],
+            "rows": [[None, "3", 5, None]],
         },
         {
             "sql": INSERT.format(
-                "COALESCE(TO_CLOB(:2), EMPTY_CLOB())",
-                "JSON(:3 EXTENDED)",
-                "JSON(:4 EXTENDED)",
+                "JSON(:1 EXTENDED)",
+                "JSON(:2 EXTENDED)",
+                "COALESCE(TO_CLOB(:4), EMPTY_CLOB())",
             ),
             "binds": binds,
-            "rows": [[6, "", double, double]],
+            "rows": [[double, double, 6, ""]],
         },
     ]
 
@@ -783,7 +729,8 @@ def test_dump_rows_of_json_columns():
 def test_dump_rows_of_a_json_value_that_a_load_would_change():
     """The dump stops before it reads a row."""
     calls = []
-    row = (("1", Lob('[{"$oracleDate":"2020-02-29T00:00:00"},{"$oid":"00"}]')), (-1,))
+    text = '[{"$oracleDate":"2020-02-29T00:00:00"},{"$oid":"00"}]'
+    row = ((Lob('["2020-02-29T00:00:00",{"$oid":"00"}]'), "1"), (Lob(text),))
     cursor = JsonCursor(calls, (3, "AAAYFsAAYAAAAGkAAA"), [row])
     columns = [("ID", "NUMBER"), ("DATA", "JSON")]
 
@@ -791,10 +738,12 @@ def test_dump_rows_of_a_json_value_that_a_load_would_change():
         NotImplementedError,
         match=re.escape(
             "Can't dump Oracle JSON column T.DATA: a load would change 3 of its "
-            "values, like the one of the row with ROWID AAAYFsAAYAAAAGkAAA. Such "
-            "a value has a type that JSON text has not, like a date, and Oracle "
-            "reads its extended text as another value: it has a vector of bits, "
-            'or also an object like {"$oid": "..."}.'
+            "values, like the one of the row with ROWID AAAYFsAAYAAAAGkAAA. "
+            "Oracle reads another value from the JSON text of such a value and "
+            "from its extended text. It can have a type that JSON text has not, "
+            'like a date, and also an object like {"$oid": "..."}. Or Oracle '
+            "doesn't read it back from its own text, like a vector of bits or a "
+            "negative zero."
         ),
     ):
         list(oracle._dump_rows(cursor, "T", columns, ["ID"], []))

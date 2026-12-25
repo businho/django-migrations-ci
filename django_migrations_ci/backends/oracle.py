@@ -85,17 +85,13 @@ KINDS = {
 # Intervals are added to zero to normalize the ones stored with mixed signs,
 # like python-oracledb binds timedelta(days=-1, seconds=1), because TO_CHAR
 # formats them wrong.
-# A value of the JSON type can have a type that JSON text has not, such as a
-# date or a double. The extended text has an object in its place, like
-# {"$oracleDate": "2020-02-29T00:00:00"}, and the plain text a string, or a
-# number for a double. Without such a value the two texts are the same.
 SELECT_EXPRESSIONS = {
     "blob": "TO_BLOB({})",
     "clob": "TO_CLOB({})",
     "date": "TO_CHAR({}, 'SYYYY-MM-DD HH24:MI:SS')",
     "interval_ds": "TO_CHAR({} + INTERVAL '0' SECOND)",
     "interval_ym": "TO_CHAR({} + INTERVAL '0' MONTH)",
-    "json": "JSON_SERIALIZE({} RETURNING CLOB EXTENDED)",
+    "json": "JSON_SERIALIZE({} RETURNING CLOB)",
     "nclob": "TO_NCLOB({})",
     "number": "TO_CHAR({}, 'TM9', 'NLS_NUMERIC_CHARACTERS=''.,''')",
     "text": "{} || ''",
@@ -121,12 +117,8 @@ INPUT_SIZES = {
 }
 # The bytes of the longest text of a JSON value that is bound as a text: a
 # longer one is a temporary LOB. The text is a bind of the JSON function, which
-# takes 32767 bytes (ORA-01461 for more). It takes 8191 bytes when a row of the
-# statement has 8192 bytes or more for a LOB column before it (ORA-24816), as
-# measured on Oracle 23.26. For a table with a LOB column the limit is half of
-# that, the figure in the cause that Oracle gives for the error.
+# takes 32767 bytes (ORA-01461 for more).
 MAX_JSON_TEXT = 32767
-MAX_JSON_TEXT_WITH_A_LOB = 4000
 # python-oracledb 26 binds empty LOBs as nulls, so they are created in SQL.
 EMPTY_LOB_EXPRESSIONS = {
     "blob": "COALESCE(TO_BLOB({}), EMPTY_BLOB())",
@@ -134,27 +126,47 @@ EMPTY_LOB_EXPRESSIONS = {
     "nclob": "COALESCE(TO_NCLOB({}), TO_NCLOB(EMPTY_CLOB()))",
 }
 
-# Not 0 for a JSON value with a type that JSON text has not: its two texts are
-# not the same. A load reads such a value from its extended text, and the others
-# from their plain text.
-JSON_TYPED = (
-    "DBMS_LOB.COMPARE(JSON_SERIALIZE({0} RETURNING CLOB), "
-    "JSON_SERIALIZE({0} RETURNING CLOB EXTENDED))"
+# A value of the JSON type can have a type that JSON text has not, such as a
+# date or a double. Its text has a string or a number in that place, and that
+# is what Oracle reads from it. Its extended text has an object, like
+# {"$oracleDate": "2020-02-29T00:00:00"}, and Oracle reads the date from it
+# when it reads the text as extended.
+#
+# True when the text of a JSON value keeps it: Oracle reads the same value from
+# it, with the same types. What says it is the extended text of each of the two
+# values, read as a text with no types. JSON_EQUAL of the two values themselves
+# doesn't: for it a double is the same as a number of that size. JSON_EQUAL and
+# not a comparison of texts: Oracle can give the keys of an object in another
+# order when it reads the object from a text, and it is the same value. With
+# ERROR ON ERROR a failure of the comparison is an error, and not a value that
+# its text doesn't keep.
+JSON_TEXT_KEEPS = (
+    "JSON_EQUAL(JSON(JSON_SERIALIZE({0} RETURNING CLOB EXTENDED)), "
+    "JSON(JSON_SERIALIZE(JSON(JSON_SERIALIZE({0} RETURNING CLOB)) "
+    "RETURNING CLOB EXTENDED)) ERROR ON ERROR)"
+)
+# The extended text of a JSON value that its text doesn't keep, and null for
+# the others. A load reads it with EXTENDED_JSON.
+EXTENDED_TEXT = (
+    "CASE WHEN NOT " + JSON_TEXT_KEEPS + " "
+    "THEN JSON_SERIALIZE({0} RETURNING CLOB EXTENDED) END"
 )
 EXTENDED_JSON = "JSON({} EXTENDED)"
-# How many values of a JSON column are another value after a load, and the row
-# of one of them. Oracle reads every object of the extended form as a value of
-# its type, also one that is an object in the table, like the {"$oid": "..."}
-# of the Extended JSON of MongoDB. The plain text keeps that object and the
-# extended text a date, and none of them a value with both. Oracle 23 reads the
-# extended text of a vector of bits as an object. JSON_EQUAL and not a
-# comparison of texts: a load can give the keys of an object in another order,
-# and it is the same value. It has the values and not their texts: for Oracle
-# 21c a text with only a date or a number is no JSON there. The ROWID of an
-# index-organized table is no ROWID for ROWIDTOCHAR.
+# How many values of a JSON column are kept by none of the two texts, and the
+# row of one of them. In an extended text Oracle reads every object of the
+# extended form as a value of its type, also one that is an object in the
+# table, like the {"$oid": "..."} of the Extended JSON of MongoDB. So a value
+# with a date and such an object is another value after a load. And Oracle
+# doesn't read some values back from its own extended text, like a vector of
+# bits or a negative zero. JSON_EQUAL has the values and not their texts: for
+# Oracle 21c a text with only a date or a number is no JSON there. The ROWID of
+# an index-organized table is no ROWID for ROWIDTOCHAR.
 JSON_CHANGED = """
     SELECT COUNT(*), MIN('' || ROWID) FROM "{table}"
-    WHERE {typed} <> 0 AND NOT JSON_EQUAL("{column}", {loaded})
+    WHERE NOT {text_keeps} AND NOT JSON_EQUAL(
+        {column}, JSON(JSON_SERIALIZE({column} RETURNING CLOB EXTENDED) EXTENDED)
+        ERROR ON ERROR
+    )
 """
 
 # The test user of Django, for a cursor of Django.
@@ -454,6 +466,11 @@ def _dump_rows(cursor, table, columns, primary_key, identity_columns):
         (column, _column_kind(table, column, data_type))
         for column, data_type in columns
     ]
+    # The JSON columns first, in the query and in the statements of a load.
+    # There the text of a JSON value is a bind of a function, and after the
+    # bind of a long value of a LOB column a text of more than 8191 bytes is
+    # ORA-24816, for all the rows of the statement.
+    columns.sort(key=lambda column: column[1] != "json")
     for column, kind in columns:
         if kind == "json":
             _check_json(cursor, table, column)
@@ -463,15 +480,15 @@ def _dump_rows(cursor, table, columns, primary_key, identity_columns):
     json_positions = [
         position for position, kind in enumerate(kinds, start=1) if kind == "json"
     ]
-    # After the values of a row, a number for each of its JSON values: not 0
-    # for one that is read from its extended text.
+    # After the values of a row, the extended text of each of its JSON values
+    # that needs it.
     select_list = ", ".join(
         [
             *(
                 SELECT_EXPRESSIONS.get(kind, "{}").format(name)
                 for name, kind in columns
             ),
-            *(JSON_TYPED.format(name) for name, kind in columns if kind == "json"),
+            *(EXTENDED_TEXT.format(name) for name, kind in columns if kind == "json"),
         ]
     )
     row_kinds = [*kinds, *(None for _ in json_positions)]
@@ -514,26 +531,28 @@ def _dump_rows(cursor, table, columns, primary_key, identity_columns):
         while rows:
             # Rows with empty LOBs are inserted apart, to create the empty LOBs,
             # and so are the ones with a JSON value that is read as extended.
+            # So a table with no primary key can have its rows in another order
+            # after a load.
             batches = {}
             for row in rows:
                 # A row is what the query asked for: a value for each column,
-                # and then a number for each JSON column.
+                # and then an extended text or nothing for each JSON column.
                 values = [
                     _encode(kind, value)
                     for kind, value in zip(row_kinds, row, strict=True)
                 ]
-                extended = tuple(
-                    position
-                    for index, position in enumerate(json_positions, start=len(kinds))
-                    if values[index]
-                )
+                extended = []
+                for index, position in enumerate(json_positions, start=len(kinds)):
+                    if values[index] is not None:
+                        values[position - 1] = values[index]
+                        extended.append(position)
                 del values[len(kinds) :]
                 empty_lobs = tuple(
                     position
                     for position, kind in enumerate(kinds, start=1)
                     if kind in EMPTY_LOB_EXPRESSIONS and values[position - 1] == ""
                 )
-                batches.setdefault((empty_lobs, extended), []).append(values)
+                batches.setdefault((empty_lobs, tuple(extended)), []).append(values)
             for (empty_lobs, extended), batch in batches.items():
                 yield {
                     "sql": insert(empty_lobs, extended),
@@ -647,23 +666,23 @@ def _check_json(cursor, table, column):
     """Stop the dump of a JSON column with a value that a load would change.
 
     Oracle says which ones. It doesn't say it for the region of a time zone,
-    which is its offset after a load.
+    which is its offset after a load, nor for a negative zero in a vector of
+    32 bit floats.
     """
     name = f'"{column}"'
     query = JSON_CHANGED.format(
-        table=table,
-        column=column,
-        typed=JSON_TYPED.format(name),
-        loaded=EXTENDED_JSON.format(SELECT_EXPRESSIONS["json"].format(name)),
+        table=table, column=name, text_keeps=JSON_TEXT_KEEPS.format(name)
     )
     ((changed, rowid),) = _rows(cursor, query)
     if changed:
         msg = (
             f"Can't dump Oracle JSON column {table}.{column}: a load would change "
             f"{changed} of its values, like the one of the row with ROWID {rowid}. "
-            "Such a value has a type that JSON text has not, like a date, and "
-            "Oracle reads its extended text as another value: it has a vector of "
-            'bits, or also an object like {"$oid": "..."}.'
+            "Oracle reads another value from the JSON text of such a value and "
+            "from its extended text. It can have a type that JSON text has not, "
+            'like a date, and also an object like {"$oid": "..."}. Or Oracle '
+            "doesn't read it back from its own text, like a vector of bits or a "
+            "negative zero."
         )
         raise NotImplementedError(msg)
 
@@ -683,23 +702,18 @@ def _encode(kind, value):
 def _batches(connection, kinds, rows):
     """Give the rows for each statement of a load, in the order that they have.
 
-    The text of a JSON value is a bind of the JSON function, which takes a
-    short text and not every long one. A temporary LOB works for every length,
-    with two more round trips to create it. A bind is a LOB in all the rows of
-    a statement or in none, so the rows with a long text that come one after
-    the other go in a statement of their own, with a LOB for each of their
-    JSON values.
+    The text of a JSON value is a bind of the JSON function, which takes no
+    text of more than 32767 bytes. A temporary LOB works for every length, with
+    two more round trips to create it. A bind is a LOB in all the rows of a
+    statement or in none, so the rows with a long text that come one after the
+    other go in a statement of their own, with a LOB for each of their JSON
+    values.
     """
     texts = [position for position, kind in enumerate(kinds) if kind == "json"]
-    # The kinds of the LOB columns are the ones that can have an empty LOB.
-    if any(kind in EMPTY_LOB_EXPRESSIONS for kind in kinds):
-        limit = MAX_JSON_TEXT_WITH_A_LOB
-    else:
-        limit = MAX_JSON_TEXT
 
     def has_long_text(row):
         return any(
-            row[position] is not None and len(row[position].encode()) > limit
+            row[position] is not None and len(row[position].encode()) > MAX_JSON_TEXT
             for position in texts
         )
 

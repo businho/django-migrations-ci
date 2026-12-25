@@ -229,19 +229,20 @@ the column at that value. The dumped database gives the same ids as before, and
 the databases restored from the cache continue at the same ids.
 
 A value in an Oracle column of the `JSON` type can have a type that JSON text
-doesn't have, like a date or a double. To keep it, the dump has the extended
-text of Oracle for a value with such a type, where a date is the object
-`{"$oracleDate": "2020-02-29T00:00:00"}`, and the plain JSON text for the other
-values. In an extended text Oracle reads every object of that form as the value
-it stands for, also one that is an object in the column, like the
-`{"$oid": "..."}` of the Extended JSON of MongoDB. No text keeps a value that
-has a date and an object like that. Before it reads a `JSON` column, the dump
-asks Oracle whether a load would change one of its values, and fails if so
-instead of caching another value in its place. It is the same for a vector of
-bits in a `JSON` value.
+doesn't have, like a date or a double, and Oracle reads a string or a number
+from its JSON text. For a value that its JSON text doesn't keep, the dump has
+the extended text of Oracle, where a date is the object
+`{"$oracleDate": "2020-02-29T00:00:00"}`. In an extended text Oracle reads every
+object of that form as the value it stands for, also one that is an object in
+the column, like the `{"$oid": "..."}` of the Extended JSON of MongoDB. So no
+text keeps a value that has a date and an object like that. And Oracle doesn't
+read some values back from its own text, like a vector of bits or a negative
+zero. Before it reads a `JSON` column, the dump asks Oracle whether a load would
+change one of its values, and fails if so instead of caching another value in
+its place.
 
 A database restored from the cache has the same rows as the one the migrations
-create, with two known exceptions:
+create, with three known exceptions:
 
 * On MySQL, a number inside a JSON value can change in its last digits if it
   has a fraction or doesn't fit in 64 bits: `mysqldump` writes the text MySQL
@@ -252,6 +253,9 @@ create, with two known exceptions:
   its time zone after a load, like `+01:00`, and not its region, like
   `Europe/Lisbon`. It is the same moment. The texts that Oracle makes of the
   value have only the offset.
+* On Oracle, a negative zero in a vector of 32 bit floats inside a value of a
+  `JSON` column is a zero with no sign after a load. Oracle says that the two
+  vectors are the same.
 
 ## Database names for parallel tests
 
