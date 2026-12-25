@@ -1,6 +1,8 @@
+import array
 import datetime as dt
 import decimal
 import json
+import math
 import os
 import re
 
@@ -1658,3 +1660,841 @@ def test_dump_and_load_views_that_need_other_views(tmp_path):
             assert {status for *_, status in after[0]} == {"VALID"}
 
     assert (tmp_path / "dump_again").read_text() == (tmp_path / "dump").read_text()
+
+
+# For a column of the JSON type: the first release of Oracle with the value, an
+# expression for it and the type that Oracle says it has. The types after the
+# first eight are not in the JSON text: there a date is a string.
+JSON_VALUES = [
+    (21, """JSON('{"a": [1, 2.5, null, true], "s": "x''y ç 🚌"}')""", "object"),
+    (21, "JSON('12345678901234567890123456789.0123456789')", "number"),
+    (21, """JSON('"2020-02-29T00:00:00"')""", "string"),
+    (21, "JSON('null')", "null"),
+    (21, "NULL", None),
+    # Objects that only look like the ones of the extended text of Oracle.
+    (21, """JSON('{"$oracleDate": "not a date"}')""", "object"),
+    (21, """JSON('{"$gt": 5}')""", "object"),
+    # An object that Oracle reads as a number from an extended text.
+    (21, """JSON('{"$numberInt": "5"}')""", "object"),
+    (21, "JSON_SCALAR(DATE '2020-02-29')", "date"),
+    (21, "JSON_SCALAR(TIMESTAMP '2020-02-29 23:59:59.123456789')", "timestamp"),
+    (21, "JSON_SCALAR(HEXTORAW('00FF'))", "binary"),
+    (21, "JSON_SCALAR(TO_BINARY_DOUBLE('1.5'))", "double"),
+    (21, "JSON_SCALAR(BINARY_DOUBLE_NAN)", "double"),
+    (21, "JSON_SCALAR(-BINARY_DOUBLE_INFINITY)", "double"),
+    (21, "JSON_SCALAR(TO_BINARY_FLOAT('1.5'))", "float"),
+    (21, "JSON_SCALAR(INTERVAL '1 02:03:04.5' DAY TO SECOND)", "daysecondInterval"),
+    (21, "JSON_SCALAR(INTERVAL '-3-7' YEAR TO MONTH)", "yearmonthInterval"),
+    (
+        23,
+        "JSON_SCALAR(TIMESTAMP '2020-02-29 23:59:59.5 -03:00')",
+        "timestamp with time zone",
+    ),
+]
+# A date and a double inside an object and an array, and a text that takes more
+# than a VARCHAR2 can have.
+JSON_NESTED = f"""
+    JSON_OBJECT(
+        'd' VALUE JSON_SCALAR(DATE '2020-02-29'),
+        'l' VALUE JSON_ARRAY(JSON_SCALAR(TO_BINARY_DOUBLE('0.5')) RETURNING JSON),
+        's' VALUE TO_CLOB('{"x" * 4000}') || TO_CLOB('{"y" * 4000}')
+        RETURNING JSON
+    )
+"""
+INSERT_JSON = "INSERT INTO doc VALUES ({}, {})"
+# The type of each value and of what is inside the object, and its text: how
+# long it is and how it starts. Not the text as a CLOB: Oracle 21c only keeps
+# that one until the next fetch.
+JSON_STATE = """
+    SELECT id, JSON_VALUE(data, '$.type()'), JSON_VALUE(data, '$.d.type()'),
+           JSON_VALUE(data, '$.l[0].type()'),
+           DBMS_LOB.GETLENGTH(JSON_SERIALIZE(data RETURNING CLOB)),
+           JSON_SERIALIZE(data RETURNING VARCHAR2(4000) TRUNCATE)
+    FROM doc ORDER BY id
+"""
+
+
+def test_dump_and_load_json_values(tmp_path):
+    """A column of the JSON type has values of types that JSON text has not.
+
+    Oracle writes a date as a string in JSON text, and a double as a number. A
+    load of that text makes a string and a number of them.
+    """
+    connection = connections["default"]
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        connection.ensure_connection()
+        release = connection.oracle_version[0]
+        values = [
+            (expression, kind)
+            for since, expression, kind in JSON_VALUES
+            if since <= release
+        ]
+        with connection.connection.cursor() as cursor:
+            cursor.execute("CREATE TABLE doc (id NUMBER PRIMARY KEY, data JSON)")
+            for row, (expression, _) in enumerate(values, start=1):
+                cursor.execute(INSERT_JSON.format(row, expression))
+            cursor.execute(INSERT_JSON.format(0, JSON_NESTED))
+            before = _query(cursor, JSON_STATE)
+        connection.connection.commit()
+        oracle.dump(connection, tmp_path / "dump")
+
+    assert [tuple(kinds) for _, *kinds, _, _ in before] == [
+        ("object", "date", "double"),
+        *((kind, None, None) for _, kind in values),
+    ]
+    # The string and the date have the same text.
+    assert before[3][5] == before[9][5] == '"2020-02-29T00:00:00"'
+    assert before[0][4] > 8000
+
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        oracle.load(connection, (tmp_path / "dump").read_text())
+        oracle.dump(connection, tmp_path / "dump_again")
+        with connection.connection.cursor() as cursor:
+            after = _query(cursor, JSON_STATE)
+
+    assert after == before
+    assert (tmp_path / "dump_again").read_text() == (tmp_path / "dump").read_text()
+
+
+# Objects of the forms that Oracle reads as a value of another type from an
+# extended text. The first two are of the Extended JSON of MongoDB.
+EXTENDED_FORMS = [
+    '{"_id":{"$oid":"507f1f77bcf86cd799439011"},"n":{"$numberInt":"5"}}',
+    '{"a":[{"$numberDecimal":"1.50"}]}',
+    '{"$oracleDate":"2020-02-29T00:00:00"}',
+]
+
+
+def test_dump_and_load_json_objects_of_the_extended_form(tmp_path):
+    """An object that looks like a value of the extended text stays an object."""
+    connection = connections["default"]
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            cursor.execute("CREATE TABLE doc (id NUMBER PRIMARY KEY, data JSON)")
+            cursor.executemany(
+                "INSERT INTO doc VALUES (:1, JSON(:2))",
+                list(enumerate(EXTENDED_FORMS)),
+            )
+            before = _query(cursor, JSON_STATE)
+        connection.connection.commit()
+        oracle.dump(connection, tmp_path / "dump")
+
+    assert [(kind, text) for _, kind, _, _, _, text in before] == [
+        ("object", text) for text in EXTENDED_FORMS
+    ]
+
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        oracle.load(connection, (tmp_path / "dump").read_text())
+        oracle.dump(connection, tmp_path / "dump_again")
+        with connection.connection.cursor() as cursor:
+            assert _query(cursor, JSON_STATE) == before
+
+    assert (tmp_path / "dump_again").read_text() == (tmp_path / "dump").read_text()
+
+
+# The type of a number and of an object, and the text of the value.
+JSON_NUMBER_STATE = """
+    SELECT id, JSON_VALUE("the data", '$.p.type()'),
+           JSON_VALUE("the data", '$._id.type()'), JSON_SERIALIZE("the data")
+    FROM doc ORDER BY id
+"""
+
+
+def test_dump_and_load_a_json_value_that_only_its_text_keeps(tmp_path):
+    """A number that is a double, next to an object of the extended form.
+
+    Oracle 23 keeps a number that is out of the range of NUMBER as a double,
+    and reads a double again from its JSON text. From the extended text of the
+    value it reads another type for the object.
+    """
+    connection = connections["default"]
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            _execute(
+                cursor,
+                # A name that needs its quotes in every statement.
+                'CREATE TABLE doc (id NUMBER PRIMARY KEY, "the data" JSON)',
+                """
+                INSERT INTO doc VALUES (
+                    1, JSON('{"_id":{"$oid":"507f1f77bcf86cd799439011"},"p":1e-200}')
+                )
+                """,
+                """INSERT INTO doc VALUES (2, JSON('{"p":1e-200}'))""",
+            )
+            before = _query(cursor, JSON_NUMBER_STATE)
+        connection.connection.commit()
+        oracle.dump(connection, tmp_path / "dump")
+
+    if connection.oracle_version >= (23,):
+        assert before == [
+            (
+                1,
+                "double",
+                "object",
+                '{"_id":{"$oid":"507f1f77bcf86cd799439011"},"p":1E-200}',
+            ),
+            (2, "double", None, '{"p":1E-200}'),
+        ]
+
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        oracle.load(connection, (tmp_path / "dump").read_text())
+        oracle.dump(connection, tmp_path / "dump_again")
+        with connection.connection.cursor() as cursor:
+            assert _query(cursor, JSON_NUMBER_STATE) == before
+
+    assert (tmp_path / "dump_again").read_text() == (tmp_path / "dump").read_text()
+
+
+# Eleven keys: Oracle gives the keys of an object of more than ten in an order
+# of its own when it reads the object from a text. python-oracledb writes them
+# in the order of the dict.
+JSON_KEYS = [
+    "id",
+    "name",
+    "created",
+    "tags",
+    "price",
+    "status",
+    "owner",
+    "email",
+    "total",
+    "items",
+    "notes",
+]
+
+
+def test_dump_and_load_json_values_of_a_table_with_a_name_in_quotes(tmp_path):
+    """The names of the table and of the column are between quotes.
+
+    Also in the query that asks which values a load would change.
+    """
+    connection = connections["default"]
+    state = """
+        SELECT id, JSON_VALUE("the data", '$.type()') FROM "my docs" ORDER BY id
+    """
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            _execute(
+                cursor,
+                'CREATE TABLE "my docs" (id NUMBER PRIMARY KEY, "the data" JSON)',
+                """INSERT INTO "my docs" VALUES (1, JSON('1'))""",
+                """INSERT INTO "my docs" VALUES (2, JSON_SCALAR(DATE '2020-02-29'))""",
+            )
+            before = _query(cursor, state)
+        connection.connection.commit()
+        oracle.dump(connection, tmp_path / "dump")
+
+    assert before == [(1, "number"), (2, "date")]
+
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        oracle.load(connection, (tmp_path / "dump").read_text())
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            assert _query(cursor, state) == before
+
+
+def test_dump_and_load_a_json_string_with_half_a_surrogate_pair(tmp_path):
+    """A string that is no Unicode text has U+FFFD in that place after a load.
+
+    Oracle takes half of a surrogate pair in a string of a JSON value, and
+    writes U+FFFD for it in the text that it makes of the value. The README
+    has it as an exception. It was so before the dump kept the types of the
+    JSON values.
+    """
+    connection = connections["default"]
+    state = "SELECT RAWTOHEX(UTL_RAW.CAST_TO_RAW(JSON_SERIALIZE(data))) FROM doc"
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            _execute(
+                cursor,
+                "CREATE TABLE doc (id NUMBER PRIMARY KEY, data JSON)",
+                r"""INSERT INTO doc VALUES (1, JSON('["\ud83d"]'))""",
+            )
+            before = _query(cursor, state)
+        connection.connection.commit()
+        oracle.dump(connection, tmp_path / "dump")
+
+    # The bytes of [" and of "], and between them the ones of U+D83D.
+    assert before == [("5B22EDA0BD225D",)]
+
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        oracle.load(connection, (tmp_path / "dump").read_text())
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            # And the ones of U+FFFD.
+            assert _query(cursor, state) == [("5B22EFBFBD225D",)]
+
+
+def test_dump_and_load_a_json_value_written_by_the_driver(tmp_path):
+    """Dicts that python-oracledb binds as JSON values, one with a datetime.
+
+    A load reads their keys in another order, and they are the same values. So
+    the other one, with an object of the extended form and nothing that JSON
+    text has not, has its JSON text in the dump.
+    """
+    connection = connections["default"]
+    document = {
+        **dict.fromkeys(JSON_KEYS, 1),
+        "created": dt.datetime.fromisoformat("2020-02-29T12:00:00"),
+    }
+    other = {**dict.fromkeys(JSON_KEYS, 1), "o": {"$oid": "507f1f77bcf86cd799439011"}}
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            cursor.execute("CREATE TABLE doc (id NUMBER PRIMARY KEY, data JSON)")
+            cursor.setinputsizes(None, connection.Database.DB_TYPE_JSON)
+            cursor.executemany(
+                "INSERT INTO doc VALUES (:1, :2)", [[1, document], [2, other]]
+            )
+            before = _query(cursor, "SELECT JSON_SERIALIZE(data) FROM doc ORDER BY id")
+        connection.connection.commit()
+        oracle.dump(connection, tmp_path / "dump")
+
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        oracle.load(connection, (tmp_path / "dump").read_text())
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            loaded = _query(
+                cursor, "SELECT data, JSON_SERIALIZE(data) FROM doc ORDER BY id"
+            )
+
+    assert [value for value, _ in loaded] == [document, other]
+    # The keys are in another order after the load, or the test shows nothing.
+    assert [list(json.loads(text)) for (text,) in before] == [
+        JSON_KEYS,
+        [*JSON_KEYS, "o"],
+    ]
+    assert list(json.loads(loaded[0][1])) != JSON_KEYS
+    assert list(json.loads(loaded[1][1])) != [*JSON_KEYS, "o"]
+
+
+def test_dump_and_load_a_json_date_after_a_long_text(tmp_path):
+    """The only value with a type comes after more text than a VARCHAR2 has."""
+    connection = connections["default"]
+    kinds = "SELECT JSON_VALUE(data, '$[1].type()') FROM doc"
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            _execute(
+                cursor,
+                "CREATE TABLE doc (id NUMBER PRIMARY KEY, data JSON)",
+                """
+                INSERT INTO doc VALUES (
+                    1,
+                    JSON_ARRAY(
+                        RPAD(TO_CLOB('x'), 40000, 'x'), JSON_SCALAR(DATE '2020-02-29')
+                        RETURNING JSON
+                    )
+                )
+                """,
+            )
+            assert _query(cursor, kinds) == [("date",)]
+        connection.connection.commit()
+        oracle.dump(connection, tmp_path / "dump")
+
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        oracle.load(connection, (tmp_path / "dump").read_text())
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            assert _query(cursor, kinds) == [("date",)]
+
+
+# The type of a timestamp, and its moment with the name of its time zone.
+JSON_TIME_ZONE = """
+    SELECT JSON_VALUE(data, '$.type()'),
+           TO_CHAR(
+               JSON_VALUE(data, '$' RETURNING TIMESTAMP WITH TIME ZONE),
+               'YYYY-MM-DD HH24:MI TZR'
+           )
+    FROM doc
+"""
+
+
+def test_dump_and_load_a_json_timestamp_with_a_region(tmp_path):
+    """The region of a time zone is its offset after a load: a known exception.
+
+    The texts that Oracle makes of the value have the offset only, and Oracle
+    says that the value of a load is the same one.
+    """
+    connection = connections["default"]
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        connection.ensure_connection()
+        if connection.oracle_version < (23,):
+            pytest.skip("Oracle has no JSON timestamp with a time zone before 23.")
+        with connection.connection.cursor() as cursor:
+            _execute(
+                cursor,
+                "CREATE TABLE doc (id NUMBER PRIMARY KEY, data JSON)",
+                """
+                INSERT INTO doc VALUES (
+                    1, JSON_SCALAR(TIMESTAMP '2020-07-01 12:00:00 Europe/Lisbon')
+                )
+                """,
+            )
+            before = _query(cursor, JSON_TIME_ZONE)
+        connection.connection.commit()
+        oracle.dump(connection, tmp_path / "dump")
+
+    assert before == [("timestamp with time zone", "2020-07-01 12:00 EUROPE/LISBON")]
+
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        oracle.load(connection, (tmp_path / "dump").read_text())
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            assert _query(cursor, JSON_TIME_ZONE) == [
+                ("timestamp with time zone", "2020-07-01 12:00 +01:00")
+            ]
+
+
+# A string of a number of characters: its text has two more, the quotes.
+JSON_STRING = "JSON(TO_CLOB('\"') || RPAD(TO_CLOB('{}'), {}, '{}') || '\"')"
+LONG_JSON_VALUES = [
+    ("JSON('1')", "JSON('2')"),
+    # The longest text that is a VARCHAR2 for a bind: 32767 bytes.
+    (JSON_STRING.format("x", 32765, "x"), "NULL"),
+    # A byte more, and a value of another column in the same row.
+    (JSON_STRING.format("x", 32766, "x"), "JSON('3')"),
+    # 32768 bytes in fewer characters.
+    ("NULL", JSON_STRING.format("é", 16383, "é")),
+    ("JSON('4')", "JSON('5')"),
+    # A date in a long value.
+    (
+        (
+            "JSON_OBJECT('d' VALUE JSON_SCALAR(DATE '2020-02-29'), "
+            "'s' VALUE RPAD(TO_CLOB('x'), 100000, 'x') RETURNING JSON)"
+        ),
+        "JSON_SCALAR(DATE '2020-02-29')",
+    ),
+    # A date in a value and an object of the extended form in the other one of
+    # the row: each has the text that keeps it.
+    (
+        "JSON_OBJECT('d' VALUE JSON_SCALAR(DATE '2020-02-29') RETURNING JSON)",
+        """JSON('{"$oid": "507f1f77bcf86cd799439011"}')""",
+    ),
+    (
+        """JSON('{"$oid": "507f1f77bcf86cd799439011"}')""",
+        "JSON_SCALAR(DATE '2020-02-29')",
+    ),
+]
+INSERT_LONG_JSON = "INSERT INTO doc VALUES ({}, {}, {})"
+# How long the text of each value is, and the types of the date and of the others.
+LONG_JSON_STATE = """
+    SELECT id, DBMS_LOB.GETLENGTH(JSON_SERIALIZE(data RETURNING CLOB)),
+           DBMS_LOB.GETLENGTH(JSON_SERIALIZE(more RETURNING CLOB)),
+           JSON_VALUE(data, '$.d.type()'), JSON_VALUE(more, '$.type()')
+    FROM doc ORDER BY id
+"""
+
+
+def test_dump_and_load_json_values_with_a_long_text(tmp_path):
+    """A text that is no VARCHAR2 for a bind is loaded too, between the others."""
+    connection = connections["default"]
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            _execute(
+                cursor,
+                "CREATE TABLE doc (id NUMBER PRIMARY KEY, data JSON, more JSON)",
+                *(
+                    INSERT_LONG_JSON.format(number, data, more)
+                    for number, (data, more) in enumerate(LONG_JSON_VALUES, start=1)
+                ),
+            )
+            before = _query(cursor, LONG_JSON_STATE)
+        connection.connection.commit()
+        oracle.dump(connection, tmp_path / "dump")
+
+    assert before == [
+        (1, 1, 1, None, "number"),
+        (2, 32767, None, None, None),
+        (3, 32768, 1, None, "number"),
+        # Two bytes for each of its 16383 letters.
+        (4, None, 16385, None, "string"),
+        (5, 1, 1, None, "number"),
+        (6, 100034, 21, "date", "date"),
+        (7, 27, 35, "date", "object"),
+        (8, 35, 21, None, "date"),
+    ]
+
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        oracle.load(connection, (tmp_path / "dump").read_text())
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            assert _query(cursor, LONG_JSON_STATE) == before
+        oracle.dump(connection, tmp_path / "again")
+
+    assert (tmp_path / "again").read_bytes() == (tmp_path / "dump").read_bytes()
+
+
+INSERT_KEYLESS = "INSERT INTO keyless VALUES (2, RPAD('n', 4000, 'n'), {})"
+
+
+def test_load_json_values_with_a_long_text_in_the_order_of_the_dump(tmp_path):
+    """The row with a long text stays between the others.
+
+    The rows of a statement of the dump are loaded in its order, also when one
+    of them has a text that is a LOB, before the longest text of a VARCHAR2
+    column. The table has no primary key: nothing else orders its rows.
+    """
+    connection = connections["default"]
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            _execute(
+                cursor,
+                "CREATE TABLE keyless (n NUMBER, name VARCHAR2(4000), data JSON)",
+                "INSERT INTO keyless VALUES (1, 'a', JSON('1'))",
+                INSERT_KEYLESS.format(JSON_STRING.format("x", 32766, "x")),
+                "INSERT INTO keyless VALUES (3, 'c', JSON('3'))",
+            )
+        connection.connection.commit()
+        oracle.dump(connection, tmp_path / "dump")
+
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        oracle.load(connection, (tmp_path / "dump").read_text())
+        oracle.dump(connection, tmp_path / "again")
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            assert _query(cursor, "SELECT n, LENGTHB(name) FROM keyless") == [
+                (1, 1),
+                (2, 4000),
+                (3, 1),
+            ]
+
+    assert (tmp_path / "again").read_bytes() == (tmp_path / "dump").read_bytes()
+
+
+# A CLOB of a number of characters, which is a bind of no function.
+LONG_CLOB = "RPAD(TO_CLOB('n'), {}, 'n')"
+# The values of the columns note, title, photo and data of each row.
+JSON_AFTER_A_LOB = [
+    # The shortest CLOB and the shortest JSON text that fail as binds of one
+    # statement, in the order of the columns: 8192 characters and 8192 bytes.
+    (LONG_CLOB.format(8192), "NULL", "NULL", JSON_STRING.format("x", 8190, "x")),
+    # The CLOB in a row and the JSON text in the next one.
+    (LONG_CLOB.format(50000), "NULL", "NULL", "JSON('1')"),
+    ("'a'", "NULL", "NULL", JSON_STRING.format("x", 9998, "x")),
+    # After a long BLOB, which the test writes.
+    ("NULL", "NULL", "EMPTY_BLOB()", JSON_STRING.format("x", 9998, "x")),
+    # Empty LOBs, which a load creates in SQL, and a date in a long value.
+    (
+        "EMPTY_CLOB()",
+        "TO_NCLOB(EMPTY_CLOB())",
+        "EMPTY_BLOB()",
+        (
+            "JSON_ARRAY(JSON_SCALAR(DATE '2020-02-29'), "
+            "RPAD(TO_CLOB('x'), 9000, 'x') RETURNING JSON)"
+        ),
+    ),
+    # After a long NCLOB.
+    ("NULL", f"TO_NCLOB({LONG_CLOB.format(8192)})", "NULL", "JSON('2')"),
+    ("NULL", "NULL", "NULL", JSON_STRING.format("x", 8190, "x")),
+    # The longest JSON text that is bound as a text: 32767 bytes.
+    (LONG_CLOB.format(50000), "NULL", "NULL", JSON_STRING.format("x", 32765, "x")),
+]
+INSERT_JSON_AFTER_A_LOB = "INSERT INTO doc VALUES ({}, {}, {}, {}, {})"
+# How long each value is, and the types of the JSON value and of what comes
+# first in it: for Oracle a value that is no array is the first of itself.
+JSON_AFTER_A_LOB_STATE = """
+    SELECT id, DBMS_LOB.GETLENGTH(note), DBMS_LOB.GETLENGTH(title),
+           DBMS_LOB.GETLENGTH(photo),
+           DBMS_LOB.GETLENGTH(JSON_SERIALIZE(data RETURNING CLOB)),
+           JSON_VALUE(data, '$.type()'), JSON_VALUE(data, '$[0].type()')
+    FROM doc ORDER BY id
+"""
+
+
+def test_dump_and_load_json_values_after_a_long_lob(tmp_path):
+    """A JSON text is loaded in a statement with a long value of a LOB column.
+
+    After the bind of that value Oracle takes no text of more than 8191 bytes
+    for the JSON function, in any row of the statement. So the JSON values are
+    the first binds.
+    """
+    connection = connections["default"]
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            _execute(
+                cursor,
+                """
+                CREATE TABLE doc (
+                    id NUMBER PRIMARY KEY, note CLOB, title NCLOB, photo BLOB,
+                    data JSON
+                )
+                """,
+                *(
+                    INSERT_JSON_AFTER_A_LOB.format(number, *values)
+                    for number, values in enumerate(JSON_AFTER_A_LOB, start=1)
+                ),
+            )
+            cursor.execute("UPDATE doc SET photo = :1 WHERE id = 4", [b"\xab" * 60000])
+            before = _query(cursor, JSON_AFTER_A_LOB_STATE)
+        connection.connection.commit()
+        oracle.dump(connection, tmp_path / "dump")
+
+    assert before == [
+        (1, 8192, None, None, 8192, "string", "string"),
+        (2, 50000, None, None, 1, "number", "number"),
+        (3, 1, None, None, 10000, "string", "string"),
+        (4, None, None, 60000, 10000, "string", "string"),
+        (5, 0, 0, 0, 9026, "array", "date"),
+        (6, None, 8192, None, 1, "number", "number"),
+        (7, None, None, None, 8192, "string", "string"),
+        (8, 50000, None, None, 32767, "string", "string"),
+    ]
+
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        oracle.load(connection, (tmp_path / "dump").read_text())
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            assert _query(cursor, JSON_AFTER_A_LOB_STATE) == before
+        oracle.dump(connection, tmp_path / "again")
+
+    assert (tmp_path / "again").read_bytes() == (tmp_path / "dump").read_bytes()
+
+
+def test_dump_json_values_that_oracle_frees_at_the_next_fetch(tmp_path, monkeypatch):
+    """The text of a JSON value is read before the next fetch of rows.
+
+    Oracle 21c frees it then. Oracle 23 only does it when asked, with VALUE.
+    """
+    connection = connections["default"]
+    if connection.oracle_version < (23,):
+        pytest.skip("Oracle has no VALUE for the LOB of a JSON function before 23.")
+    monkeypatch.setitem(
+        oracle.SELECT_EXPRESSIONS,
+        "json",
+        "JSON_SERIALIZE({} RETURNING CLOB VALUE)",
+    )
+    # More than a batch, and more than the rows that come with a statement.
+    monkeypatch.setattr(oracle, "BATCH_SIZE", 3)
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            _execute(
+                cursor,
+                "CREATE TABLE doc (id NUMBER PRIMARY KEY, data JSON)",
+                *(
+                    INSERT_JSON.format(number, f"JSON('{number}')")
+                    for number in range(7)
+                ),
+            )
+        connection.connection.commit()
+        oracle.dump(connection, tmp_path / "dump")
+
+    rows = [
+        row
+        for line in (tmp_path / "dump").read_text().splitlines()
+        for row in json.loads(line).get("rows", [])
+    ]
+    # The JSON value is the first of a row.
+    assert rows == [[str(number), number] for number in range(7)]
+
+
+def test_dump_and_load_boolean_values(tmp_path):
+    """A column of the BOOLEAN type, which Oracle has from 23."""
+    connection = connections["default"]
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        connection.ensure_connection()
+        if connection.oracle_version < (23,):
+            pytest.skip("Oracle has no BOOLEAN column before 23.")
+        with connection.connection.cursor() as cursor:
+            _execute(
+                cursor,
+                """
+                CREATE TABLE flags (
+                    id NUMBER GENERATED BY DEFAULT ON NULL AS IDENTITY PRIMARY KEY,
+                    flag BOOLEAN DEFAULT TRUE,
+                    sure BOOLEAN NOT NULL
+                )
+                """,
+                # The first row of the dump has no value for the first of them.
+                "INSERT INTO flags (flag, sure) VALUES (NULL, FALSE)",
+                "INSERT INTO flags (flag, sure) VALUES (TRUE, TRUE)",
+                "INSERT INTO flags (flag, sure) VALUES (FALSE, TRUE)",
+            )
+        connection.connection.commit()
+        oracle.dump(connection, tmp_path / "dump")
+
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        oracle.load(connection, (tmp_path / "dump").read_text())
+        oracle.dump(connection, tmp_path / "dump_again")
+        with connection.connection.cursor() as cursor:
+            cursor.execute("INSERT INTO flags (sure) VALUES (FALSE)")
+            assert _query(cursor, "SELECT id, flag, sure FROM flags ORDER BY id") == [
+                (1, None, False),
+                (2, True, True),
+                (3, False, True),
+                # The default of the column.
+                (4, True, False),
+            ]
+
+    assert (tmp_path / "dump_again").read_text() == (tmp_path / "dump").read_text()
+
+
+# An object that Oracle reads as a value of another type from an extended
+# text, for a value that also has a date.
+JSON_WITH_A_DATE = (
+    "JSON_ARRAY(JSON_SCALAR(DATE '2020-02-29'), {} '{}' FORMAT JSON RETURNING JSON)"
+)
+
+
+# What the dump says of a column with values that a load would change.
+JSON_CHANGED_MESSAGE = (
+    "Can't dump Oracle JSON column DOC.DATA: a load would change {} of its values, "
+    "like the one of the row with ROWID {}. Oracle reads another value from the "
+    "JSON text of such a value and from its extended text. It can have a type "
+    "that JSON text has not, like a date, and also an object like "
+    '{{"$oid": "..."}}. Or Oracle doesn\'t read it back from its own text, like a '
+    "vector of bits, some vectors of 64 bit floats or a negative zero."
+)
+
+
+@pytest.mark.parametrize(
+    ("since", "expression"),
+    [
+        (
+            (21,),
+            JSON_WITH_A_DATE.format("", '{"$oracleDate": "2020-02-29T00:00:00"}'),
+        ),
+        # The next two are of the Extended JSON of MongoDB.
+        ((21,), JSON_WITH_A_DATE.format("", '{"a": [{"$numberDecimal": "1.50"}]}')),
+        # After more of the text than a VARCHAR2 can have.
+        (
+            (21,),
+            JSON_WITH_A_DATE.format(
+                "RPAD(TO_CLOB('x'), 40000, 'x'),",
+                '{"$oid": "507f1f77bcf86cd799439011"}',
+            ),
+        ),
+        # A vector of bits, which Oracle 23 reads as an object from its own
+        # extended text. It has no vectors of bits before 23.5.
+        ((23, 5), "JSON_SCALAR(TO_VECTOR('[1, 0, 255]', 24, BINARY))"),
+        # A vector of 64 bit floats. Oracle 23.26 writes 3.186334968293E-011 for
+        # its element. Take this case out when a release writes it right.
+        ((23, 4), "JSON_SCALAR(TO_VECTOR('[0.3186334968293]', 1, FLOAT64))"),
+    ],
+)
+def test_dump_a_json_value_that_a_load_would_change(
+    connection, cursor, tmp_path, since, expression
+):
+    """The dump stops: its cache would have another value in the place."""
+    if connection.oracle_version < since:
+        pytest.skip("Oracle has no value like this one in this release.")
+    _execute(
+        cursor,
+        "CREATE TABLE doc (id NUMBER PRIMARY KEY, data JSON)",
+        # A date, and an object of the extended form in a value with no date:
+        # one of the two texts keeps each of them.
+        "INSERT INTO doc VALUES (1, JSON_SCALAR(DATE '2020-02-29'))",
+        """INSERT INTO doc VALUES (2, JSON('{"$oid": "507f1f77bcf86cd799439011"}'))""",
+        INSERT_JSON.format(3, expression),
+        INSERT_JSON.format(4, expression),
+    )
+    ((rowid,),) = _query(cursor, "SELECT MIN('' || ROWID) FROM doc WHERE id > 2")
+
+    with pytest.raises(
+        NotImplementedError, match=re.escape(JSON_CHANGED_MESSAGE.format(2, rowid))
+    ):
+        oracle.dump(connection, tmp_path / "dump")
+
+
+def test_dump_a_json_value_that_a_load_would_change_in_an_index_organized_table(
+    connection, cursor, tmp_path
+):
+    """The message has the ROWID of the row, which is of another kind there."""
+    _execute(
+        cursor,
+        "CREATE TABLE doc (id NUMBER PRIMARY KEY, data JSON) ORGANIZATION INDEX",
+        INSERT_JSON.format(
+            1, JSON_WITH_A_DATE.format("", '{"$oid": "507f1f77bcf86cd799439011"}')
+        ),
+    )
+    ((rowid,),) = _query(cursor, "SELECT '' || ROWID FROM doc")
+
+    with pytest.raises(
+        NotImplementedError, match=re.escape(JSON_CHANGED_MESSAGE.format(1, rowid))
+    ):
+        oracle.dump(connection, tmp_path / "dump")
+
+
+def test_dump_a_json_negative_zero(connection, cursor, tmp_path):
+    """Oracle writes a negative zero as 0 in the two texts: none keeps its sign.
+
+    Only the values say it: their texts are the same after a load.
+    """
+    cursor.execute("CREATE TABLE doc (id NUMBER PRIMARY KEY, data JSON)")
+    # From a bind: SQL has no negative zero.
+    cursor.setinputsizes(connection.Database.DB_TYPE_BINARY_DOUBLE)
+    cursor.execute("INSERT INTO doc VALUES (1, JSON_SCALAR(:1))", [-0.0])
+    ((rowid, value),) = _query(cursor, "SELECT '' || ROWID, data FROM doc")
+    assert math.copysign(1, value) == -1
+
+    with pytest.raises(
+        NotImplementedError, match=re.escape(JSON_CHANGED_MESSAGE.format(1, rowid))
+    ):
+        oracle.dump(connection, tmp_path / "dump")
+
+
+def test_dump_and_load_a_json_vector_with_a_negative_zero(tmp_path):
+    """A zero in a vector of 32 bit floats has no sign after a load.
+
+    A known exception: Oracle says that the vector of a load is the same one.
+    """
+    connection = connections["default"]
+    vector = array.array("f", [-0.0, 1.5])
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        connection.ensure_connection()
+        if connection.oracle_version < (23, 4):
+            pytest.skip("Oracle has no vectors before 23.4.")
+        with connection.connection.cursor() as cursor:
+            cursor.execute("CREATE TABLE doc (id NUMBER PRIMARY KEY, data JSON)")
+            cursor.setinputsizes(connection.Database.DB_TYPE_JSON)
+            cursor.execute("INSERT INTO doc VALUES (1, :1)", [vector])
+            ((before,),) = _query(cursor, "SELECT data FROM doc")
+        connection.connection.commit()
+        oracle.dump(connection, tmp_path / "dump")
+
+    assert before == vector
+    assert math.copysign(1, before[0]) == -1
+
+    django.create_test_db(connection, verbosity=0)
+    with django.test_db(connection):
+        oracle.load(connection, (tmp_path / "dump").read_text())
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            ((after,),) = _query(cursor, "SELECT data FROM doc")
+
+    assert after == vector
+    assert math.copysign(1, after[0]) == 1
