@@ -241,9 +241,10 @@ read some values back from its own text, like a vector of bits, some vectors of
 Oracle whether a load would change one of its values, and fails if so instead
 of caching another value in its place.
 
-On Oracle, the rows of a table with no primary key can be in another order
-after a load. Rows with an empty LOB, and rows with a `JSON` value that the dump
-has as extended text, are inserted apart from the others.
+On Oracle, a query with no `ORDER BY` can give the rows of a table in another
+order after a load. The dump reads the rows in the order of the primary key, if
+the table has one. And a load inserts apart from the others the rows with an
+empty LOB and the rows with a `JSON` value that the dump has as extended text.
 
 A database restored from the cache has the same rows as the one the migrations
 create, with these known exceptions:
@@ -265,8 +266,10 @@ create, with these known exceptions:
   from a text, and says that the two values are the same. It was seen with
   objects of more than ten keys that python-oracledb wrote.
 * On Oracle, a string inside a value of a `JSON` column can have what is no
-  Unicode text, like half of a surrogate pair. After a load it has the
-  character U+FFFD in that place.
+  Unicode text, like half of a surrogate pair. Oracle writes the character
+  U+FFFD in that place in the text of the value, and that is what a load reads.
+  An object with two keys like that can't be dumped: Oracle doesn't read its
+  own text of it.
 
 ## Database names for parallel tests
 

@@ -1791,7 +1791,7 @@ def test_dump_and_load_a_json_string_with_half_a_surrogate_pair(tmp_path):
     """A string that is no Unicode text has U+FFFD in that place after a load.
 
     Oracle takes half of a surrogate pair in a string of a JSON value, and
-    python-oracledb reads U+FFFD in the text that Oracle makes of it. The README
+    writes U+FFFD for it in the text that it makes of the value. The README
     has it as an exception. It was so before the dump kept the types of the
     JSON values.
     """
@@ -2283,8 +2283,8 @@ JSON_CHANGED_MESSAGE = (
         # A vector of bits, which Oracle 23 reads as an object from its own
         # extended text. It has no vectors of bits before 23.5.
         ((23, 5), "JSON_SCALAR(TO_VECTOR('[1, 0, 255]', 24, BINARY))"),
-        # A vector of 64 bit floats with an element of thirteen digits. Oracle
-        # 23.26 writes 3.186334968293E-011 for it, in its two texts.
+        # A vector of 64 bit floats. Oracle 23.26 writes 3.186334968293E-011 for
+        # its element. Take this case out when a release writes it right.
         ((23, 4), "JSON_SCALAR(TO_VECTOR('[0.3186334968293]', 1, FLOAT64))"),
     ],
 )

@@ -140,7 +140,13 @@ EMPTY_LOB_EXPRESSIONS = {
 # order when it reads the object from a text, and it is the same value. With
 # ERROR ON ERROR a comparison that fails is an error. Without it, it is false:
 # Oracle 21c says so of two texts that are only a scalar, like a number, which
-# it doesn't compare (ORA-40441). No value is known that makes this one fail.
+# it doesn't compare (ORA-40441). What is known to fail here is not the
+# comparison: Oracle doesn't read its own text of an object with two keys that
+# are no Unicode text (ORA-40444), and that stops the dump too.
+#
+# The comparison is of what Oracle reads from its two texts. A string that is
+# no Unicode text, like half of a surrogate pair, is U+FFFD in both of them, so
+# it is kept for this query and is not after a load.
 #
 # It has a cost. For each value Oracle writes three texts and reads them, in
 # the check of the column and again in the query of its rows.
@@ -162,9 +168,10 @@ EXTENDED_JSON = "JSON({} EXTENDED)"
 # table, like the {"$oid": "..."} of the Extended JSON of MongoDB. So a value
 # with a date and such an object is another value after a load. And Oracle
 # doesn't read some values back from its own extended text, like a vector of
-# bits or a negative zero. JSON_EQUAL has the values and not their texts: for
-# Oracle 21c a text with only a date or a number is no JSON there. The ROWID of
-# an index-organized table is no ROWID for ROWIDTOCHAR.
+# bits, some vectors of 64 bit floats or a negative zero. JSON_EQUAL has the
+# values and not their texts: for Oracle 21c a text with only a date or a
+# number is no JSON there. The ROWID of an index-organized table is no ROWID
+# for ROWIDTOCHAR.
 JSON_CHANGED = """
     SELECT COUNT(*), MIN('' || ROWID) FROM "{table}"
     WHERE NOT {text_keeps} AND NOT JSON_EQUAL(
@@ -354,8 +361,8 @@ def load(connection, content):
                 for row in entry["rows"]
             ]
             for batch in _batches(connection, kinds, rows):
-                # Before each statement: python-oracledb documents the sizes
-                # for the call that comes next, and nothing for the others.
+                # Before each statement. The documentation of python-oracledb
+                # doesn't say for how many statements the sizes are.
                 cursor.setinputsizes(
                     *(
                         size and getattr(connection.Database, size)
@@ -535,8 +542,8 @@ def _dump_rows(cursor, table, columns, primary_key, identity_columns):
         while rows:
             # Rows with empty LOBs are inserted apart, to create the empty LOBs,
             # and so are the ones with a JSON value that is read as extended.
-            # So a table with no primary key can have its rows in another order
-            # after a load.
+            # So a load can leave the rows of a table in another order, for a
+            # query that doesn't order them.
             batches = {}
             # A row is what the query asked for: a value for each column, and
             # then an extended text or nothing for each JSON column.
@@ -672,9 +679,9 @@ def _check_json(cursor, table, column):
 
     Oracle says which ones, from what it reads in its own texts. It doesn't
     say it for the region of a time zone, which is its offset after a load, nor
-    for a negative zero in a vector of 32 bit floats. And it can't say it for a
-    string that is no Unicode text, like half of a surrogate pair:
-    python-oracledb reads U+FFFD in that place.
+    for a negative zero in a vector of 32 bit floats. And this query doesn't ask
+    it for a string that is no Unicode text, like half of a surrogate pair:
+    Oracle writes U+FFFD in that place, in the two texts of the value.
     """
     name = f'"{column}"'
     query = JSON_CHANGED.format(
