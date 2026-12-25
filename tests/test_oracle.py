@@ -1137,6 +1137,15 @@ def test_dump_and_load_objects_of_each_type(tmp_path):
             assert types == oracle.SUPPORTED_OBJECT_TYPES
         connection.connection.commit()
         django.dump(connection, "dump", storage, verbosity=0)
+        # The next id of the dumped database, to expect it after a load. It is
+        # 3, or 21 when Oracle dropped the 20 values that it keeps in memory for
+        # an identity, which it can do at any time before the dump. The dump
+        # leaves the identity at its next value, with none in memory.
+        connection.ensure_connection()
+        with connection.connection.cursor() as cursor:
+            cursor.execute("INSERT INTO owner (name) VALUES ('c')")
+            next_owner = _query(cursor, "SELECT id FROM owner WHERE name = 'c'")
+        assert next_owner in ([(3,)], [(21,)])
 
     statements = [
         json.loads(line) for line in (tmp_path / "dump").read_text().splitlines()
@@ -1167,8 +1176,10 @@ def test_dump_and_load_objects_of_each_type(tmp_path):
             assert _query(cursor, "SELECT * FROM item WHERE note = 'd'") == [
                 (4, 1, 1, "d")
             ]
+            # An identity continues at the id of the dumped database.
             cursor.execute("INSERT INTO owner (name) VALUES ('c')")
-            assert _query(cursor, "SELECT id FROM owner WHERE name = 'c'") == [(3,)]
+            owner = _query(cursor, "SELECT id FROM owner WHERE name = 'c'")
+            assert owner == next_owner
             with pytest.raises(connection.Database.DatabaseError, match="ORA-02291"):
                 cursor.execute("INSERT INTO item VALUES (9, 9, 99, 'no owner')")
 
