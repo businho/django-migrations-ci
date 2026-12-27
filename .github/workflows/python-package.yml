@@ -196,7 +196,7 @@ jobs:
     # Oracle 19c, the oldest release that Django supports, has no job.
     name: Oracle 21
     runs-on: ubuntu-latest
-    # It takes about 13 minutes.
+    # It takes 15 to 20 minutes.
     timeout-minutes: 60
 
     services:
