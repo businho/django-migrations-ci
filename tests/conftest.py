@@ -12,7 +12,8 @@ from django_migrations_ci.backends import oracle
 # The tests with generated values, like tests/test_round_trip.py, try the same
 # examples in every run: a test that fails is about the change being tested.
 # To look for new bugs, run them with --hypothesis-profile=explore.
-# An Oracle dump takes more than 10 seconds, even of one table.
+# The first Oracle dumps of a test database take 6 seconds or more each, even of
+# one table, and so do all of them when the server has a small shared pool.
 _slow_database = os.getenv("DATABASES_MODULE") == "oracle"
 hypothesis.settings.register_profile(
     "fixed",

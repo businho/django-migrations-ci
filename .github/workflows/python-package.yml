@@ -67,20 +67,21 @@ jobs:
     - uses: actions/checkout@v7
       with:
         persist-credentials: false
-    - &oracle-queries
-      name: Let Oracle keep the queries that it parsed
-      # A dump asks DBMS_METADATA for the DDL, and nearly all of its time was
-      # the parse of the queries that Oracle makes for that, again in each
-      # dump. The shared pool of the image is too small for them: each one
-      # takes the place of another. And after the first run of a query Oracle
-      # can parse it again, to correct how many rows it expected.
+    - &oracle-memory
+      name: Give Oracle a larger shared pool
+      # Only for the time that the tests take. A dump asks DBMS_METADATA for
+      # the DDL, and most of its time is the parse of the queries that Oracle
+      # makes for that. The shared pool of the image is too small to keep them
+      # for the next dump of the same test database. The memory comes from the
+      # buffer cache. The query shows both in the log.
       env:
         CONTAINER: ${{ job.services.oracle.id }}
       run: |
         docker exec -i "$CONTAINER" sqlplus -S / as sysdba <<'EOF'
         WHENEVER SQLERROR EXIT FAILURE
         ALTER SYSTEM SET shared_pool_size = 700M SCOPE = MEMORY;
-        ALTER SYSTEM SET "_optimizer_use_feedback" = FALSE SCOPE = MEMORY;
+        SELECT component, current_size / 1048576 AS mb
+        FROM v$sga_dynamic_components WHERE current_size > 0;
         EOF
     - name: Set up Python ${{ matrix.python-version }}
       uses: actions/setup-python@v7
@@ -216,7 +217,7 @@ jobs:
     - uses: actions/checkout@v7
       with:
         persist-credentials: false
-    - *oracle-queries
+    - *oracle-memory
     - uses: actions/setup-python@v7
       with:
         python-version: "3.14"
@@ -248,7 +249,7 @@ jobs:
     - uses: actions/checkout@v7
       with:
         persist-credentials: false
-    - *oracle-queries
+    - *oracle-memory
     - uses: actions/setup-python@v7
       with:
         python-version: "3.14"
@@ -277,7 +278,7 @@ jobs:
     - uses: actions/checkout@v7
       with:
         persist-credentials: false
-    - *oracle-queries
+    - *oracle-memory
     - uses: actions/setup-python@v7
       with:
         python-version: "3.14"
