@@ -87,6 +87,7 @@ def test_get_unique_connections_leaves_mirrors_out(mocker):
         del connections["replica"]
 
 
+@pytest.mark.usefixtures("new_oracle_test_user")
 def test_create_test_db_replaces_the_database_when_not_told_to_keep_it():
     djangoframework.setup()
     connection = connections["default"]

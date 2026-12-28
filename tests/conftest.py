@@ -80,6 +80,71 @@ def _drop_oracle_test_user(connection):
                 cursor.execute(statement % params)
 
 
+# How to drop each type of object, in an order that Oracle accepts. The others,
+# such as an index or the sequence of an identity, go with their table.
+ORACLE_DROPS = {
+    "MATERIALIZED VIEW": "",
+    "TABLE": "CASCADE CONSTRAINTS PURGE",
+    "VIEW": "CASCADE CONSTRAINTS",
+    "SYNONYM": "",
+    "SEQUENCE": "",
+    "FUNCTION": "",
+    "PROCEDURE": "",
+    "PACKAGE": "",
+    "TYPE": "FORCE",
+}
+
+# What Django lets the test user do.
+ORACLE_PRIVILEGES = {
+    "CREATE MATERIALIZED VIEW",
+    "CREATE PROCEDURE",
+    "CREATE SEQUENCE",
+    "CREATE SESSION",
+    "CREATE TABLE",
+    "CREATE TRIGGER",
+    "CREATE VIEW",
+}
+
+
+def empty_oracle_test_user(connection):
+    """Leave the test user as Django creates it, without dropping it.
+
+    A type of object that this doesn't know how to drop makes it drop the user.
+    """
+    # The connection of a test may be the one of the test user.
+    oracle.restore_user(connection)
+    params = connection.creation._get_test_db_params()
+    user = params["user"].upper()
+    with connection.cursor() as cursor:
+        for object_type, options in ORACLE_DROPS.items():
+            cursor.execute(
+                """
+                SELECT object_name FROM dba_objects
+                WHERE owner = %s AND object_type = %s
+                """,
+                [user, object_type],
+            )
+            for (name,) in cursor.fetchall():
+                # Some go with another one, as the table of a materialized view
+                # does. What counts is what is left at the end.
+                with contextlib.suppress(DatabaseError):
+                    cursor.execute(f'DROP {object_type} {user}."{name}" {options}')
+        # The tables that a test dropped. Before the first test there is no
+        # tablespace.
+        with contextlib.suppress(DatabaseError):
+            cursor.execute(f"PURGE TABLESPACE {params['tblspace']} USER {user}")
+
+        cursor.execute("SELECT privilege FROM dba_sys_privs WHERE grantee = %s", [user])
+        for (privilege,) in cursor.fetchall():
+            if privilege not in ORACLE_PRIVILEGES:
+                cursor.execute(f"REVOKE {privilege} FROM {user}")
+
+        cursor.execute("SELECT COUNT(*) FROM dba_objects WHERE owner = %s", [user])
+        (left,) = cursor.fetchone()
+    if left:
+        _drop_oracle_test_user(connection)
+
+
 def drop_all_test_databases():
     """Drop the test databases of every vendor, and their clones.
 
@@ -117,11 +182,58 @@ def drop_oracle_test_user():
             _drop_oracle_test_user(connection)
 
 
+@pytest.fixture
+def new_oracle_test_user():
+    """Ask for a test user of Oracle that Django creates and drops.
+
+    It is for a test of how that is done. The other tests have the user of
+    `keep_oracle_test_user`.
+    """
+
+
+@pytest.fixture(autouse=True)
+def keep_oracle_test_user(request, monkeypatch, drop_oracle_test_user):
+    """Make every test database of Oracle with the same user, emptied.
+
+    When a user is dropped, Oracle parses again the queries that the user ran.
+    Those of DBMS_METADATA are most of the time of a dump, and of these tests.
+
+    The user has a name of its own: the tests that ask for a new user, or that
+    run pytest or a command in another process, drop the one that Django names.
+    """
+    if "new_oracle_test_user" in request.fixturenames:
+        return
+    for connection in django.get_unique_connections():
+        if connection.vendor == "oracle":
+            _keep_oracle_test_user(connection, monkeypatch)
+
+
+def _keep_oracle_test_user(connection, monkeypatch):
+    test_settings = connection.settings_dict["TEST"]
+    monkeypatch.setitem(test_settings, "USER", "test_kept")
+    monkeypatch.setitem(test_settings, "TBLSPACE", "test_kept")
+    monkeypatch.setitem(test_settings, "TBLSPACE_TMP", "test_kept_temp")
+    # Django makes a password when there is none, and gives it to the user.
+    monkeypatch.setitem(test_settings, "PASSWORD", None)
+    empty_oracle_test_user(connection)
+
+    creation = connection.creation
+    create_test_db = creation._create_test_db
+
+    def _create_test_db(verbosity=1, autoclobber=False, keepdb=False):
+        if not keepdb:
+            empty_oracle_test_user(connection)
+        return create_test_db(verbosity, autoclobber, keepdb=True)
+
+    monkeypatch.setattr(creation, "_create_test_db", _create_test_db)
+
+
 @pytest.fixture(autouse=True)
 def drop_test_databases(
     remove_sqlite3_files,
     drop_postgresql_test_databases,
     drop_mysql_test_databases,
     drop_oracle_test_user,
+    keep_oracle_test_user,
 ):
     pass

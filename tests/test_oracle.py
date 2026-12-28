@@ -13,6 +13,7 @@ from django.db import IntegrityError, connections
 
 from django_migrations_ci import django
 from django_migrations_ci.backends import oracle
+from tests.conftest import empty_oracle_test_user
 
 pytestmark = pytest.mark.skipif(
     os.getenv("DATABASES_MODULE") != "oracle",
@@ -274,6 +275,88 @@ def _load(connection, statements):
     oracle.load(connection, "\n".join(json.dumps(entry) for entry in statements))
 
 
+def _state_of_the_test_user(connection):
+    """Return who the test user is, and what a test can leave there."""
+    user = connection.creation._test_database_user().upper()
+    queries = {
+        "id": "SELECT user_id FROM dba_users WHERE username = %s",
+        "objects": "SELECT object_name FROM dba_objects WHERE owner = %s",
+        "dropped": "SELECT object_name FROM dba_recyclebin WHERE owner = %s",
+        "privileges": "SELECT privilege FROM dba_sys_privs WHERE grantee = %s",
+    }
+    state = {}
+    with connection.cursor() as cursor:
+        for name, query in queries.items():
+            cursor.execute(query, [user])
+            state[name] = {value for (value,) in cursor.fetchall()}
+    return state
+
+
+@pytest.mark.usefixtures("new_oracle_test_user")
+def test_empty_the_test_user():
+    """It is the same user as before, with what Django gives to a new one."""
+    connection = connections["default"]
+    django.create_test_db(connection, verbosity=0)
+    created = _state_of_the_test_user(connection)
+    user = connection.creation._test_database_user()
+    with connection.cursor() as cursor:
+        cursor.execute(f"GRANT CREATE SYNONYM, CREATE TYPE TO {user}")
+    with django.test_db(connection):
+        _create_schema(connection)
+        with connection.connection.cursor() as cursor:
+            for statements in ANY_ORDER:
+                _execute(cursor, *statements)
+            _execute(
+                cursor,
+                "CREATE MATERIALIZED VIEW LOG ON z_owner",
+                "CREATE MATERIALIZED VIEW owners AS SELECT id FROM z_owner",
+                'CREATE TABLE "Name in quotes" (point z_point)',
+                "CREATE VIEW ids (id PRIMARY KEY DISABLE) AS SELECT id FROM z_owner",
+                """
+                CREATE VIEW ids_of_ids (id REFERENCES ids (id) DISABLE)
+                AS SELECT id FROM ids
+                """,
+            )
+    used = _state_of_the_test_user(connection)
+    assert used["id"] == created["id"]
+    assert used["objects"] > created["objects"] == set()
+    assert used["dropped"] > created["dropped"] == set()
+    assert used["privileges"] > created["privileges"] > set()
+
+    empty_oracle_test_user(connection)
+
+    assert _state_of_the_test_user(connection) == created
+
+
+@pytest.mark.usefixtures("new_oracle_test_user")
+def test_empty_the_test_user_with_an_object_of_another_type():
+    """It drops the user: the next test has to start with nothing."""
+    connection = connections["default"]
+    django.create_test_db(connection, verbosity=0)
+    user = connection.creation._test_database_user()
+    with connection.cursor() as cursor:
+        cursor.execute(f"CREATE CLUSTER {user}.a_cluster (id NUMBER)")
+
+    empty_oracle_test_user(connection)
+
+    assert _state_of_the_test_user(connection)["id"] == set()
+
+
+def test_test_databases_with_the_same_user():
+    connection = connections["default"]
+    users = []
+    for _ in range(2):
+        django.create_test_db(connection, verbosity=0)
+        users.append(_state_of_the_test_user(connection))
+        with django.test_db(connection), connection.cursor() as cursor:
+            cursor.execute("CREATE TABLE left_behind (id NUMBER)")
+
+    first, second = users
+    assert first["id"] > set()
+    assert second == first
+
+
+@pytest.mark.usefixtures("new_oracle_test_user")
 def test_database_exists():
     connection = connections["default"]
     name = connection.creation._get_test_db_name()
@@ -283,6 +366,7 @@ def test_database_exists():
     assert oracle.database_exists(connection, name) is True
 
 
+@pytest.mark.usefixtures("new_oracle_test_user")
 def test_create_test_db_leaves_the_connection_of_the_main_user(monkeypatch):
     """Django leaves it as the test user, who cannot make the next test user."""
     connection = connections["default"]
@@ -302,6 +386,7 @@ def test_create_test_db_leaves_the_connection_of_the_main_user(monkeypatch):
     assert _fetchall(connection, "SELECT USER FROM DUAL") == [(main_user.upper(),)]
 
 
+@pytest.mark.usefixtures("new_oracle_test_user")
 def test_setup_test_db_leaves_the_connection_of_the_main_user(monkeypatch):
     """As when it creates the test user: here Django migrates it too."""
     # What a command does before it runs: the migrations need the apps.

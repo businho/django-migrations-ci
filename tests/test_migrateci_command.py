@@ -359,6 +359,7 @@ def test_migrateci_leaves_the_logging_of_the_project_alone(monkeypatch, tmpdir):
     assert root.handlers == []
 
 
+@pytest.mark.usefixtures("new_oracle_test_user")
 def test_migrateci_reuse_db(mocker, tmpdir):
     load_spy = mocker.spy(django, "load")
     cli(location=tmpdir, reuse_db=True)
@@ -440,6 +441,7 @@ def test_storages_alias(tmpdir, location):
     assert any(Path(expected_location).glob("migrateci-*"))
 
 
+@pytest.mark.usefixtures("new_oracle_test_user")
 def test_recreate_db(mocker, tmpdir):
     # It replaces the database without asking, as nobody is there to answer.
     mocker.patch("builtins.input", side_effect=AssertionError("It asked."))
