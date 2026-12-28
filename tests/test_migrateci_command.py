@@ -279,7 +279,7 @@ def test_migrateci_verbose(capsys, tmpdir, verbosity):
     )
 
 
-# The messages are the same for every database, and Oracle takes minutes.
+# The messages are the same for every database, and Oracle is the slowest.
 not_on_oracle = pytest.mark.skipif(
     os.getenv("DATABASES_MODULE") == "oracle",
     reason="It is about what the command prints, not the database.",

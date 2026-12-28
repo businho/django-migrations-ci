@@ -305,12 +305,11 @@ A change that no test notices is printed at the end, and the run fails. It also 
 a database doesn't answer after its changes, because a test fails for that too.
 
 It runs the tests on sqlite, PostgreSQL, MySQL and Oracle, one after the other: each
-database only tries the changes that the ones before didn't notice. On Oracle, where a test
-of a command takes more than 10 seconds, only the tests of `tests/test_oracle*.py` run:
-the code that only runs on Oracle has its tests there.
+database only tries the changes that the ones before didn't notice. On Oracle only the
+tests of `tests/test_oracle*.py` run: the code that only runs on Oracle has its tests there.
 
-It takes long, most of the time on Oracle. CI runs it on every pull request in five jobs,
-each with a part of the changes:
+It takes long. CI runs it on every pull request in five jobs, each with a part of the
+changes:
 
 ```bash
 tox -e mutation

@@ -10,8 +10,8 @@ of the others tries what is left. With no database named, the four of them:
 
     python tests/mutation.py sqlite postgresql mysql oracle
 
-On Oracle only the tests of tests/test_oracle*.py run: a test of a command
-takes more than 10 seconds there, and one mutant can need many of them.
+On Oracle only the tests of tests/test_oracle*.py run: the code that only runs
+on Oracle has its tests there.
 
 All of it takes long, so CI runs a part of the mutants in each of its jobs:
 
