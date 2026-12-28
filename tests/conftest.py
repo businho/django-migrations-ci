@@ -84,7 +84,7 @@ def _drop_oracle_test_user(connection):
 # such as an index or the sequence of an identity, go with their table.
 ORACLE_DROPS = {
     "MATERIALIZED VIEW": "",
-    "TABLE": "CASCADE CONSTRAINTS PURGE",
+    "TABLE": "CASCADE CONSTRAINTS",
     "VIEW": "CASCADE CONSTRAINTS",
     "SYNONYM": "",
     "SEQUENCE": "",
@@ -129,7 +129,7 @@ def empty_oracle_test_user(connection):
                 # does. What counts is what is left at the end.
                 with contextlib.suppress(DatabaseError):
                     cursor.execute(f'DROP {object_type} {user}."{name}" {options}')
-        # The tables that a test dropped. Before the first test there is no
+        # Dropped tables go to the recycle bin. Before the first test there is no
         # tablespace.
         with contextlib.suppress(DatabaseError):
             cursor.execute(f"PURGE TABLESPACE {params['tblspace']} USER {user}")
