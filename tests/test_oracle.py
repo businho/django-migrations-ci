@@ -13,7 +13,7 @@ from django.db import IntegrityError, connections
 
 from django_migrations_ci import django
 from django_migrations_ci.backends import oracle
-from tests.conftest import empty_oracle_test_user
+from tests.conftest import empty_instead_of_drop, empty_oracle_test_user
 
 pytestmark = pytest.mark.skipif(
     os.getenv("DATABASES_MODULE") != "oracle",
@@ -323,23 +323,28 @@ def test_empty_the_test_user():
     assert used["dropped"] > created["dropped"] == set()
     assert used["privileges"] > created["privileges"] > set()
 
-    empty_oracle_test_user(connection)
+    assert empty_oracle_test_user(connection) is True
 
     assert _state_of_the_test_user(connection) == created
 
 
 @pytest.mark.usefixtures("new_oracle_test_user")
-def test_empty_the_test_user_with_an_object_of_another_type():
-    """It drops the user: the next test has to start with nothing."""
+def test_empty_the_test_user_with_an_object_of_another_type(monkeypatch):
+    """The next test database has to start with nothing, with another user."""
     connection = connections["default"]
     django.create_test_db(connection, verbosity=0)
+    created = _state_of_the_test_user(connection)
     user = connection.creation._test_database_user()
     with connection.cursor() as cursor:
         cursor.execute(f"CREATE CLUSTER {user}.a_cluster (id NUMBER)")
 
-    empty_oracle_test_user(connection)
+    assert empty_oracle_test_user(connection) is False
 
-    assert _state_of_the_test_user(connection)["id"] == set()
+    empty_instead_of_drop(connection, monkeypatch)
+    django.create_test_db(connection, verbosity=0)
+    replaced = _state_of_the_test_user(connection)
+    assert replaced.pop("id") != created.pop("id")
+    assert replaced == created
 
 
 def test_test_databases_with_the_same_user():

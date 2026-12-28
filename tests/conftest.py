@@ -109,7 +109,8 @@ ORACLE_PRIVILEGES = {
 def empty_oracle_test_user(connection):
     """Leave the test user as Django creates it, without dropping it.
 
-    A type of object that this doesn't know how to drop makes it drop the user.
+    Return whether nothing is left there. Something is when a test creates an
+    object of a type that is not in ORACLE_DROPS, or a table is locked.
     """
     # The connection of a test may be the one of the test user.
     oracle.restore_user(connection)
@@ -141,8 +142,22 @@ def empty_oracle_test_user(connection):
 
         cursor.execute("SELECT COUNT(*) FROM dba_objects WHERE owner = %s", [user])
         (left,) = cursor.fetchone()
-    if left:
-        _drop_oracle_test_user(connection)
+    return left == 0
+
+
+def empty_instead_of_drop(connection, monkeypatch):
+    """Make Django keep the test user of Oracle for a new test database.
+
+    What can't be emptied is for Django, which drops the user.
+    """
+    creation = connection.creation
+    create_test_db = creation._create_test_db
+
+    def _create_test_db(verbosity=1, autoclobber=False, keepdb=False):
+        keepdb = keepdb or empty_oracle_test_user(connection)
+        return create_test_db(verbosity, autoclobber, keepdb)
+
+    monkeypatch.setattr(creation, "_create_test_db", _create_test_db)
 
 
 def drop_all_test_databases():
@@ -215,17 +230,9 @@ def _keep_oracle_test_user(connection, monkeypatch):
     monkeypatch.setitem(test_settings, "TBLSPACE_TMP", "test_kept_temp")
     # Django makes a password when there is none, and gives it to the user.
     monkeypatch.setitem(test_settings, "PASSWORD", None)
-    empty_oracle_test_user(connection)
-
-    creation = connection.creation
-    create_test_db = creation._create_test_db
-
-    def _create_test_db(verbosity=1, autoclobber=False, keepdb=False):
-        if not keepdb:
-            empty_oracle_test_user(connection)
-        return create_test_db(verbosity, autoclobber, keepdb=True)
-
-    monkeypatch.setattr(creation, "_create_test_db", _create_test_db)
+    if not empty_oracle_test_user(connection):
+        _drop_oracle_test_user(connection)
+    empty_instead_of_drop(connection, monkeypatch)
 
 
 @pytest.fixture(autouse=True)
