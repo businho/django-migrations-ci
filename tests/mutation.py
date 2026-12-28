@@ -37,11 +37,15 @@ SELECTION = {"oracle": "test_oracle"}
 # doesn't start (suspicious), as with a wrong name in an option of the plugin.
 NOTICED = {"killed", "timeout", "suspicious"}
 MOST_PARTS = 10
-# A test that every database runs and that creates its test database.
-ANSWERS = (
-    "tests/test_django.py"
-    "::test_create_test_db_replaces_the_database_when_not_told_to_keep_it"
-)
+# A test that every database runs and that creates its test database, and one
+# with the user that nearly all the tests have on Oracle.
+ANSWERS = [
+    (
+        "tests/test_django.py"
+        "::test_create_test_db_replaces_the_database_when_not_told_to_keep_it"
+    ),
+    "tests/test_oracle.py::test_test_databases_with_the_same_user",
+]
 
 
 def mutmut(*args, database=None, **kwargs):
@@ -55,10 +59,10 @@ def mutmut(*args, database=None, **kwargs):
 
 
 def answers(database):
-    """Run a test with no mutant, and return whether it passes."""
+    """Run some tests with no mutant, and return whether they pass."""
     env = dict(os.environ, DATABASES_MODULE=database)
     options = ["--no-cov", "-p", "no:cacheprovider", "-q"]
-    command = [sys.executable, "-m", "pytest", ANSWERS, *options]
+    command = [sys.executable, "-m", "pytest", *ANSWERS, *options]
     return subprocess.run(command, env=env, check=False).returncode == 0
 
 

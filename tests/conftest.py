@@ -105,14 +105,31 @@ ORACLE_PRIVILEGES = {
     "CREATE VIEW",
 }
 
+# What a user has that Django doesn't give, and what Django gives to it.
+ORACLE_USER = """
+    SELECT
+        (SELECT COUNT(*) FROM dba_objects WHERE owner = username)
+        + (SELECT COUNT(*) FROM dba_role_privs WHERE grantee = username)
+        + (SELECT COUNT(*) FROM dba_tab_privs WHERE grantee = username)
+        + (SELECT COUNT(*) FROM v$session s WHERE s.username = u.username),
+        (SELECT COUNT(*) FROM dba_sys_privs WHERE grantee = username),
+        (
+            SELECT COUNT(*) FROM dba_tablespaces
+            WHERE tablespace_name IN (default_tablespace, temporary_tablespace)
+        )
+    FROM dba_users u WHERE username = %s
+"""
+
 
 def empty_oracle_test_user(connection):
-    """Leave the test user as Django creates it, without dropping it.
+    """Empty the test user, and return whether it is as Django creates it.
 
-    Return whether nothing is left there. Something is when a test creates an
-    object of a type that is not in ORACLE_DROPS, or a table is locked.
+    It isn't when there is no user, when a run that was killed left it half
+    made, when a test left there what this doesn't drop, or when somebody is
+    still connected as the user. Django then has to make the user again, and it
+    stops the run when it can't.
     """
-    # The connection of a test may be the one of the test user.
+    # A failed test may leave the connection as the test user.
     oracle.restore_user(connection)
     params = connection.creation._get_test_db_params()
     user = params["user"].upper()
@@ -140,16 +157,24 @@ def empty_oracle_test_user(connection):
             if privilege not in ORACLE_PRIVILEGES:
                 cursor.execute(f"REVOKE {privilege} FROM {user}")
 
-        cursor.execute("SELECT COUNT(*) FROM dba_objects WHERE owner = %s", [user])
-        (left,) = cursor.fetchone()
-    return left == 0
+        cursor.execute(ORACLE_USER, [user])
+        return cursor.fetchone() == (0, len(ORACLE_PRIVILEGES), 2)
 
 
-def empty_instead_of_drop(connection, monkeypatch):
-    """Make Django keep the test user of Oracle for a new test database.
+def keep_oracle_user(connection, monkeypatch, name):
+    """Make each new test database with the user of this name, emptied.
 
-    What can't be emptied is for Django, which drops the user.
+    It starts empty, for a test that asks Django to keep the database.
     """
+    test_settings = connection.settings_dict["TEST"]
+    monkeypatch.setitem(test_settings, "USER", name)
+    monkeypatch.setitem(test_settings, "TBLSPACE", name)
+    monkeypatch.setitem(test_settings, "TBLSPACE_TMP", f"{name}_temp")
+    # Django makes a password when there is none, and gives it to the user.
+    monkeypatch.setitem(test_settings, "PASSWORD", None)
+    if not empty_oracle_test_user(connection):
+        _drop_oracle_test_user(connection)
+
     creation = connection.creation
     create_test_db = creation._create_test_db
 
@@ -190,24 +215,20 @@ def drop_mysql_test_databases():
             _drop_databases_named_test(connection, "SHOW DATABASES")
 
 
-@pytest.fixture(autouse=True)
-def drop_oracle_test_user():
+@pytest.fixture
+def new_oracle_test_user():
+    """Start with no test user in Oracle, and let Django create and drop it.
+
+    It is for a test of how that is done, also in another process. A test only
+    has to ask for this fixture: `keep_oracle_test_user` then does nothing.
+    """
     for connection in django.get_unique_connections():
         if connection.vendor == "oracle":
             _drop_oracle_test_user(connection)
 
 
-@pytest.fixture
-def new_oracle_test_user():
-    """Start with no test user in Oracle, and let Django create and drop it.
-
-    It is for a test of how that is done, also in another process. The other
-    tests have the user of `keep_oracle_test_user`.
-    """
-
-
 @pytest.fixture(autouse=True)
-def keep_oracle_test_user(request, monkeypatch, drop_oracle_test_user):
+def keep_oracle_test_user(request):
     """Make every test database of Oracle with the same user, emptied.
 
     Oracle keeps the queries that it parsed for a user until the user is
@@ -217,23 +238,14 @@ def keep_oracle_test_user(request, monkeypatch, drop_oracle_test_user):
     The user has a name of its own, for a test with `new_oracle_test_user` to
     drop another one.
     """
-    if "new_oracle_test_user" in request.fixturenames:
-        return
-    for connection in django.get_unique_connections():
-        if connection.vendor == "oracle":
-            _keep_oracle_test_user(connection, monkeypatch)
-
-
-def _keep_oracle_test_user(connection, monkeypatch):
-    test_settings = connection.settings_dict["TEST"]
-    monkeypatch.setitem(test_settings, "USER", "test_kept")
-    monkeypatch.setitem(test_settings, "TBLSPACE", "test_kept")
-    monkeypatch.setitem(test_settings, "TBLSPACE_TMP", "test_kept_temp")
-    # Django makes a password when there is none, and gives it to the user.
-    monkeypatch.setitem(test_settings, "PASSWORD", None)
-    if not empty_oracle_test_user(connection):
-        _drop_oracle_test_user(connection)
-    empty_instead_of_drop(connection, monkeypatch)
+    # Not the fixture of the same name: it would be there for each test, and
+    # undone after the cleanup of the files, which needs the directory back.
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        if "new_oracle_test_user" not in request.fixturenames:
+            for connection in django.get_unique_connections():
+                if connection.vendor == "oracle":
+                    keep_oracle_user(connection, monkeypatch, "test_kept")
+        yield
 
 
 @pytest.fixture(autouse=True)
@@ -241,7 +253,6 @@ def drop_test_databases(
     remove_sqlite3_files,
     drop_postgresql_test_databases,
     drop_mysql_test_databases,
-    drop_oracle_test_user,
     keep_oracle_test_user,
 ):
     pass
