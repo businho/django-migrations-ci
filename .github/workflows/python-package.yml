@@ -72,7 +72,7 @@ jobs:
       # Only for the time that the tests take. A dump asks DBMS_METADATA for
       # the DDL, and most of its time is the parse of the queries that Oracle
       # makes for that. The shared pool of the image is too small to keep them
-      # for the next dump of the same test database. The memory comes from the
+      # for the next dump of the same test user. The memory comes from the
       # buffer cache. The query shows both in the log.
       env:
         CONTAINER: ${{ job.services.oracle.id }}

@@ -12,8 +12,8 @@ from django_migrations_ci.backends import oracle
 # The tests with generated values, like tests/test_round_trip.py, try the same
 # examples in every run: a test that fails is about the change being tested.
 # To look for new bugs, run them with --hypothesis-profile=explore.
-# The first Oracle dumps of a test database take 6 seconds or more each, even of
-# one table, and so do all of them when the server has a small shared pool.
+# The first Oracle dumps of a test user take 6 seconds or more each, even of one
+# table, and so do all of them when the server has a small shared pool.
 _slow_database = os.getenv("DATABASES_MODULE") == "oracle"
 hypothesis.settings.register_profile(
     "fixed",
@@ -199,10 +199,10 @@ def drop_oracle_test_user():
 
 @pytest.fixture
 def new_oracle_test_user():
-    """Ask for a test user of Oracle that Django creates and drops.
+    """Start with no test user in Oracle, and let Django create and drop it.
 
-    It is for a test of how that is done. The other tests have the user of
-    `keep_oracle_test_user`.
+    It is for a test of how that is done, also in another process. The other
+    tests have the user of `keep_oracle_test_user`.
     """
 
 
@@ -210,11 +210,12 @@ def new_oracle_test_user():
 def keep_oracle_test_user(request, monkeypatch, drop_oracle_test_user):
     """Make every test database of Oracle with the same user, emptied.
 
-    When a user is dropped, Oracle parses again the queries that the user ran.
-    Those of DBMS_METADATA are most of the time of a dump, and of these tests.
+    Oracle keeps the queries that it parsed for a user until the user is
+    dropped. Those of DBMS_METADATA take most of the time of a dump, and dumps
+    take most of the time of these tests.
 
-    The user has a name of its own: the tests that ask for a new user, or that
-    run pytest or a command in another process, drop the one that Django names.
+    The user has a name of its own, for a test with `new_oracle_test_user` to
+    drop another one.
     """
     if "new_oracle_test_user" in request.fixturenames:
         return
