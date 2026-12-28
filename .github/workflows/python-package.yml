@@ -72,7 +72,7 @@ jobs:
       # Only for the time that the tests take. A dump asks DBMS_METADATA for
       # the DDL, and most of its time is the parse of the queries that Oracle
       # makes for that. The shared pool of the image is too small to keep them
-      # for the next dump of the same test database. The memory comes from the
+      # for the next dump of the same test user. The memory comes from the
       # buffer cache. The query shows both in the log.
       env:
         CONTAINER: ${{ job.services.oracle.id }}
@@ -196,7 +196,7 @@ jobs:
     # Oracle 19c, the oldest release that Django supports, has no job.
     name: Oracle 21
     runs-on: ubuntu-latest
-    # It takes 15 to 20 minutes.
+    # It takes about 6 minutes.
     timeout-minutes: 60
 
     services:
@@ -269,8 +269,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # A part of the changes in each job: all of them take long, most of
-        # the time on Oracle.
+        # A part of the changes in each job: all of them take long.
         part: ["1/5", "2/5", "3/5", "4/5", "5/5"]
     services: *services
 

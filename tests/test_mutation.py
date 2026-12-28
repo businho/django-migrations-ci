@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests import mutation, test_django
+from tests import mutation, test_django, test_oracle
 
 
 @pytest.mark.parametrize(
@@ -39,11 +39,16 @@ def test_part_that_is_not_one(value):
         mutation.part(value)
 
 
-def test_answers_runs_a_test_that_exists():
-    path, _, name = mutation.ANSWERS.partition("::")
+def test_answers_runs_tests_that_exist():
+    modules = {
+        "tests/test_django.py": test_django,
+        "tests/test_oracle.py": test_oracle,
+    }
+    tests = [test.partition("::") for test in mutation.ANSWERS]
 
-    assert path == "tests/test_django.py"
-    assert callable(getattr(test_django, name))
+    assert [path for path, _, _ in tests] == list(modules)
+    for path, _, name in tests:
+        assert callable(getattr(modules[path], name))
 
 
 @pytest.mark.parametrize(
@@ -59,7 +64,7 @@ def test_answers(mocker, returncode, expected):
     assert mutation.answers("mysql") is expected
 
     (command,), options = run.call_args
-    assert mutation.ANSWERS in command
+    assert [arg for arg in command if "::" in arg] == mutation.ANSWERS
     assert options["env"]["DATABASES_MODULE"] == "mysql"
 
 

@@ -10,8 +10,8 @@ of the others tries what is left. With no database named, the four of them:
 
     python tests/mutation.py sqlite postgresql mysql oracle
 
-On Oracle only the tests of tests/test_oracle*.py run: a test of a command
-takes more than 10 seconds there, and one mutant can need many of them.
+On Oracle only the tests of tests/test_oracle*.py run: the code that only runs
+on Oracle has its tests there.
 
 All of it takes long, so CI runs a part of the mutants in each of its jobs:
 
@@ -37,11 +37,15 @@ SELECTION = {"oracle": "test_oracle"}
 # doesn't start (suspicious), as with a wrong name in an option of the plugin.
 NOTICED = {"killed", "timeout", "suspicious"}
 MOST_PARTS = 10
-# A test that every database runs and that creates its test database.
-ANSWERS = (
-    "tests/test_django.py"
-    "::test_create_test_db_replaces_the_database_when_not_told_to_keep_it"
-)
+# A test that every database runs and that creates its test database, and one
+# with the user that nearly all the tests have on Oracle.
+ANSWERS = [
+    (
+        "tests/test_django.py"
+        "::test_create_test_db_replaces_the_database_when_not_told_to_keep_it"
+    ),
+    "tests/test_oracle.py::test_test_databases_with_the_same_user",
+]
 
 
 def mutmut(*args, database=None, **kwargs):
@@ -55,10 +59,10 @@ def mutmut(*args, database=None, **kwargs):
 
 
 def answers(database):
-    """Run a test with no mutant, and return whether it passes."""
+    """Run some tests with no mutant, and return whether they pass."""
     env = dict(os.environ, DATABASES_MODULE=database)
     options = ["--no-cov", "-p", "no:cacheprovider", "-q"]
-    command = [sys.executable, "-m", "pytest", ANSWERS, *options]
+    command = [sys.executable, "-m", "pytest", *ANSWERS, *options]
     return subprocess.run(command, env=env, check=False).returncode == 0
 
 

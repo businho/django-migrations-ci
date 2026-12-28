@@ -172,7 +172,7 @@ def setup_django():
 
 
 @pytest.fixture
-def project(pytester, monkeypatch):
+def project(pytester, monkeypatch, new_oracle_test_user):
     pytest.importorskip("pytest_django")
     return Project(pytester, monkeypatch)
 
