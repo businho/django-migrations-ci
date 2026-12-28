@@ -104,7 +104,8 @@ sqlite needs no server. The other databases are the services of
 `.github/workflows/python-package.yml`, with the same users and passwords, and
 `POSTGRES_HOST`, `MYSQL_HOST` and `ORACLE_HOST` say where they are when not on `localhost`.
 `ORACLE_SERVICE` is the database of the Oracle server when it is not `FREEPDB1`: the server
-of the `Oracle 21` job has `XEPDB1`.
+of the `Oracle 21` job has `XEPDB1`. The workflow also gives Oracle a larger shared pool:
+without it the tests pass too, and take longer.
 
 ```bash
 tox -e lint,mypy
