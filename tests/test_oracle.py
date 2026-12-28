@@ -351,6 +351,8 @@ def test_empty_the_test_user(created):
         "CREATE CLUSTER {user}.of_a_type_that_is_not_dropped (id NUMBER)",
         "GRANT SELECT_CATALOG_ROLE TO {user}",
         "GRANT EXECUTE ON sys.dbms_aq TO {user}",
+        # What Oracle does after some wrong passwords, when it has a limit.
+        "ALTER USER {user} ACCOUNT LOCK",
         # What a run leaves when it is killed while Django makes the user.
         "DROP USER {user} CASCADE",
         "REVOKE CREATE TRIGGER FROM {user}",
@@ -401,16 +403,22 @@ def test_make_the_test_user_again_with_a_connection_left_open(created):
         left_open.close()
 
 
-def test_empty_the_test_user_that_a_failed_test_left_connected(created):
+def test_start_after_a_test_that_left_its_test_user_connected(created, monkeypatch):
+    """As one that fails after Django creates its user."""
     connection = connections["default"]
     main_user = connection.settings_dict["USER"]
     # Django leaves the connection as the test user.
     connection.creation._create_test_db(verbosity=0, autoclobber=True)
-    assert connection.settings_dict["USER"] != main_user
+    assert connection.settings_dict["USER"] == "test_other"
 
-    assert empty_oracle_test_user(connection) is True
-
+    # What each test does first.
+    keep_oracle_user(connection, monkeypatch, "test_kept")
     assert connection.settings_dict["USER"] == main_user
+    django.create_test_db(connection, verbosity=0)
+
+    # With the password of this user, not of the other one.
+    with django.test_db(connection):
+        assert _fetchall(connection, "SELECT USER FROM DUAL") == [("TEST_KEPT",)]
 
 
 def test_a_test_starts_with_an_empty_user(created, monkeypatch):

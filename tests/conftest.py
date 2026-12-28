@@ -12,7 +12,7 @@ from django_migrations_ci.backends import oracle
 # The tests with generated values, like tests/test_round_trip.py, try the same
 # examples in every run: a test that fails is about the change being tested.
 # To look for new bugs, run them with --hypothesis-profile=explore.
-# The first Oracle dumps of a test user take 6 seconds or more each, even of one
+# The first Oracle dumps of a server take 6 seconds or more each, even of one
 # table, and so do all of them when the server has a small shared pool.
 _slow_database = os.getenv("DATABASES_MODULE") == "oracle"
 hypothesis.settings.register_profile(
@@ -117,7 +117,7 @@ ORACLE_USER = """
             SELECT COUNT(*) FROM dba_tablespaces
             WHERE tablespace_name IN (default_tablespace, temporary_tablespace)
         )
-    FROM dba_users u WHERE username = %s
+    FROM dba_users u WHERE username = %s AND account_status = 'OPEN'
 """
 
 
@@ -125,12 +125,10 @@ def empty_oracle_test_user(connection):
     """Empty the test user, and return whether it is as Django creates it.
 
     It isn't when there is no user, when a run that was killed left it half
-    made, when a test left there what this doesn't drop, or when somebody is
-    still connected as the user. Django then has to make the user again, and it
-    stops the run when it can't.
+    made, when a test left there what this doesn't drop, when wrong passwords
+    locked it, or when somebody is still connected as the user. Django then has
+    to make the user again, and it stops the run when it can't.
     """
-    # A failed test may leave the connection as the test user.
-    oracle.restore_user(connection)
     params = connection.creation._get_test_db_params()
     user = params["user"].upper()
     with connection.cursor() as cursor:
@@ -166,6 +164,9 @@ def keep_oracle_user(connection, monkeypatch, name):
 
     It starts empty, for a test that asks Django to keep the database.
     """
+    # A failed test may leave the connection as its test user. That also saves
+    # the password of that user, so it comes before the settings of this one.
+    oracle.restore_user(connection)
     test_settings = connection.settings_dict["TEST"]
     monkeypatch.setitem(test_settings, "USER", name)
     monkeypatch.setitem(test_settings, "TBLSPACE", name)
