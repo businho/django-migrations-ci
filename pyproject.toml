@@ -34,7 +34,7 @@ migrateci = "django_migrations_ci.pytest_plugin"
 
 [dependency-groups]
 dev = [
-    "hypothesis>=6.150",
+    "hypothesis>=6.168.5",
     "mysqlclient>=2.3.2",
     "psycopg2>=2.9.13",
     "pytest>=9.0",
